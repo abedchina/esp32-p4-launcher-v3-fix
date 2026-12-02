@@ -14,7 +14,10 @@
  */
 #define TASK_AIRWRITE 4
 #define AW_MAXP     600                /* points of one digit */
-#define AW_STILL_MS 1200
+#define AW_STILL_MS 1500               /* finger resting in one place this long = digit done */
+#define AW_LOST_MS  1000               /* no hand this long = hand gone */
+#define AW_OUT_MS   500                /* out of the box this long = digit done */
+#define AW_MARGIN   40                 /* while writing, the box is this much bigger */
 #define AW_S        28
 #define AW_NUM      14                 /* digits kept on the top line */
 #define AW_BX0      170                /* the writing box (camera pixels) */
@@ -244,33 +247,42 @@ static void aw_step(void)
     if (aw_req_del) { aw_req_del = 0; int n = (int)strlen(aw_num); if (n) aw_num[n - 1] = 0; }
 
     float x0, y0, x1, y1;
-    static int miss;
-    if (aw_detect(&x0, &y0, &x1, &y1)) {
+    static int64_t seen_t, out_t;
+    static float ax, ay;                                  /* where the finger rests (stillness check) */
+    bool seen = aw_detect(&x0, &y0, &x1, &y1);
+    if (seen) {
         float tx, ty;
         aw_fingertip(x0, y0, x1, y1, &tx, &ty);
         if (aw_hand && hypotf(tx - aw_tx, ty - aw_ty) < 150) {     /* smooth, but follow fast moves */
             aw_tx += 0.6f * (tx - aw_tx); aw_ty += 0.6f * (ty - aw_ty);
         } else { aw_tx = tx; aw_ty = ty; }
         aw_hx0 = x0; aw_hy0 = y0; aw_hx1 = x1; aw_hy1 = y1;
-        aw_hand = 1; miss = 0;
-    } else if (++miss >= 3) aw_hand = 0;                 /* a missed frame or two keeps the pen */
+        aw_hand = 1; seen_t = now;
+    } else if (now - seen_t > AW_LOST_MS * 1000LL) aw_hand = 0;   /* missed frames keep the pen */
 
     float x = aw_tx, y = aw_ty;
-    bool pen = aw_hand && aw_in_box(x, y);
-    if (aw_wait_move && (!pen || hypotf(x - aw_wx, y - aw_wy) > 30)) aw_wait_move = 0;
-    if (aw_wait_move) pen = false;
-    aw_pen = pen;
     int n = aw_np;
+    /* inside: the box to start a digit, the box + a margin while writing (a small slip is not the end) */
+    bool inside = n ? x >= AW_BX0 - AW_MARGIN && x < AW_BX1 + AW_MARGIN && y >= AW_BY0 - AW_MARGIN && y < AW_BY1 + AW_MARGIN
+                    : aw_in_box(x, y);
+    if (aw_wait_move && (!inside || hypotf(x - aw_wx, y - aw_wy) > 40)) aw_wait_move = 0;
+    bool pen = aw_hand && inside && !aw_wait_move;
+    aw_pen = pen;
     if (pen) {
-        float d = n ? hypotf(x - aw_pt[n - 1][0], y - aw_pt[n - 1][1]) : 1e9f;
-        if (!n) aw_moved_t = now;
-        if ((!n || d > 2) && n < AW_MAXP) { aw_pt[n][0] = x; aw_pt[n][1] = y; aw_np = n + 1; }
-        if (d > 8 && n) aw_moved_t = now;
-        if (aw_np > 4 && now - aw_moved_t > AW_STILL_MS * 1000LL) {      /* held still: done */
+        out_t = 0;
+        if (!n || hypotf(x - ax, y - ay) > 25) { ax = x; ay = y; aw_moved_t = now; }   /* moved away from the rest point */
+        if (seen) {
+            float d = n ? hypotf(x - aw_pt[n - 1][0], y - aw_pt[n - 1][1]) : 1e9f;
+            if ((!n || d > 2) && n < AW_MAXP) { aw_pt[n][0] = x; aw_pt[n][1] = y; aw_np = n + 1; }
+        }
+        if (aw_np > 6 && now - aw_moved_t > AW_STILL_MS * 1000LL) {      /* held still: done */
             aw_finish();
             aw_wait_move = 1; aw_wx = x; aw_wy = y;
         }
-    } else if (n > 0) aw_finish();                       /* left the box / hand gone: done */
+    } else if (n > 0) {                                   /* out of the box / hand gone for a while: done */
+        if (!out_t) out_t = now;
+        if (!aw_hand || now - out_t > AW_OUT_MS * 1000LL) { aw_finish(); out_t = 0; }
+    }
 }
 
 static int airwrite_thread(void *arg)
