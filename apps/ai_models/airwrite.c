@@ -196,6 +196,8 @@ static void aw_recognise(void)
     aw_res_t = papp_time_us();
 }
 
+static bool aw_ext(const float (*p)[2], int tip, int pip) { return pdist(p[tip], p[0]) > pdist(p[pip], p[0]) * 1.1f; }
+
 static void airwrite_step(const pose_res_t *pr)
 {
     if (aw_req_clear) { aw_req_clear = 0; aw_num[0] = 0; aw_digit = -1; aw_ghost = 0; }
@@ -207,7 +209,8 @@ static void airwrite_step(const pose_res_t *pr)
         float cx = 0.6f * p[8][0] + 0.4f * p[7][0], cy = 0.6f * p[8][1] + 0.4f * p[7][1];
         aw_nn_cx = cx; aw_nn_cy = cy; aw_nn_ox = p[8][0] - cx; aw_nn_oy = p[8][1] - cy;
         aw_nn_t = pr->t;
-        aw_nn_hand = 1;
+        /* lock only on a pointing hand: index up, middle / ring / little finger down */
+        aw_nn_hand = aw_ext(p, 8, 6) && !aw_ext(p, 12, 10) && !aw_ext(p, 16, 14) && !aw_ext(p, 20, 18) ? 2 : 1;
     } else aw_nn_hand = 0;
     aw_nn_seq++;
 }
@@ -236,22 +239,26 @@ static bool aw_track(const uint16_t *f, int stride)
     for (int j = 0; j < TW; j++)
         for (int i = 0; i < TW; i++)
             aw_win[j * TW + i] = (uint8_t)aw_grey(f, stride, cx + (i - TW / 2) * 2, cy + (j - TW / 2) * 2);
-    int best = INT32_MAX, bx = 0, by = 0;
+    /* cost = picture difference + a penalty for moving away from where the finger is heading:
+     * the neighbouring fingers look alike, the locked one is the one that moves smoothly */
+    static int vx, vy;                                    /* last move, half-size pixels */
+    int best = INT32_MAX, best_sad = 0, bx = 0, by = 0;
     for (int dy = -TR; dy <= TR; dy++)
         for (int dx = -TR; dx <= TR; dx++) {
-            int sad = 0;
-            for (int j = 0; j < TP && sad < best; j++) {
+            int ex = dx - vx, ey = dy - vy, cost = 6 * (ex * ex + ey * ey);
+            for (int j = 0; j < TP && cost < best; j++) {
                 const uint8_t *w = &aw_win[(j + TR + dy) * TW + TR + dx], *t = &aw_tpl[j * TP];
-                for (int i = 0; i < TP; i++) sad += abs(w[i] - t[i]);
+                for (int i = 0; i < TP; i++) cost += abs(w[i] - t[i]);
             }
-            if (sad < best || (sad == best && dx * dx + dy * dy < bx * bx + by * by)) { best = sad; bx = dx; by = dy; }
+            if (cost < best) { best = cost; bx = dx; by = dy; best_sad = cost - 6 * ((dx - vx) * (dx - vx) + (dy - vy) * (dy - vy)); }
         }
-    if (best > TP * TP * 28) return false;               /* nothing like the finger near here */
+    if (best_sad > TP * TP * 28) { vx = vy = 0; return false; }   /* nothing like the finger near here */
+    vx = bx / 2; vy = by / 2;                             /* damped: half of the last move */
     aw_tx += bx * 2; aw_ty += by * 2;
-    for (int j = 0; j < TP; j++)                          /* follow slow changes of the finger's look */
+    for (int j = 0; j < TP; j++)                          /* follow slow changes of the finger's look, slowly */
         for (int i = 0; i < TP; i++) {
             int v = aw_win[(j + TR + by) * TW + TR + bx + i];
-            aw_tpl[j * TP + i] = (uint8_t)((aw_tpl[j * TP + i] * 3 + v) >> 2);
+            aw_tpl[j * TP + i] = (uint8_t)((aw_tpl[j * TP + i] * 7 + v) >> 3);
         }
     return true;
 }
@@ -272,29 +279,26 @@ static void aw_finish(void)                               /* hand the digit to t
 /* every camera frame (already mirrored), before it goes to the AI thread */
 static void airwrite_frame(const uint16_t *f, int stride, int64_t t)
 {
-    /* a new hand-model result: start the tracker, or correct it */
+    /* a new hand-model result. Not locked: lock on the index finger when a pointing hand was
+     * seen twice in a row at the same place (steady, so the old result still fits this frame).
+     * Locked: the hand model is ignored, the tracker keeps that finger until it is really gone. */
+    static float last_x, last_y;
+    static int last_ok;
     if (aw_nn_seq != aw_nn_used) {
         aw_nn_used = aw_nn_seq;
-        if (aw_nn_hand) {
-            aw_nn_miss = 0;
-            float hx, hy;
-            if (!aw_trk) {
-                aw_tx = aw_nn_cx; aw_ty = aw_nn_cy;
-                aw_grab(f, stride, aw_tx, aw_ty);
-                aw_trk = 1;
-            } else if (aw_hist_at(aw_nn_t, &hx, &hy)) {
-                float ex = aw_nn_cx - hx, ey = aw_nn_cy - hy;
-                if (ex * ex + ey * ey > 12 * 12) {        /* drifted: move it, take a new picture of the finger */
-                    aw_tx += ex; aw_ty += ey;
-                    aw_grab(f, stride, aw_tx, aw_ty);
-                }
-            }
+        bool point = aw_nn_hand == 2;
+        if (!aw_trk && point && last_ok && hypotf(aw_nn_cx - last_x, aw_nn_cy - last_y) < 25) {
+            aw_tx = aw_nn_cx; aw_ty = aw_nn_cy;
             aw_ox = aw_nn_ox; aw_oy = aw_nn_oy;
-        } else if (++aw_nn_miss >= 2) aw_trk = 0;         /* no hand twice in a row */
+            aw_grab(f, stride, aw_tx, aw_ty);
+            aw_trk = 1; aw_lost = 0;
+            papp_log("air writing: locked on the finger at %d,%d", (int)aw_tx, (int)aw_ty);
+        }
+        last_ok = point; last_x = aw_nn_cx; last_y = aw_nn_cy;
     }
 
     bool was = aw_trk;
-    if (aw_trk && !aw_track(f, stride)) { if (++aw_lost >= 3) aw_trk = 0; }
+    if (aw_trk && !aw_track(f, stride)) { if (++aw_lost >= 3) { aw_trk = 0; papp_log("air writing: finger lost"); } }
     else aw_lost = 0;
     if (aw_trk) {
         int i = aw_hn % HN;
@@ -408,8 +412,8 @@ static void airwrite_draw(char *lab, int labn, uint16_t *lab_col)
     else if (fresh && aw_digit == -2) snprintf(lab, labn, "NOT SURE - WRITE AGAIN");
     else if (fresh && aw_digit == -3) snprintf(lab, labn, "TOO SMALL - WRITE BIGGER");
     else if (pen) snprintf(lab, labn, "WRITING...");
-    else if (aw_trk) snprintf(lab, labn, "FINGER INTO THE BOX");
-    else snprintf(lab, labn, "SHOW ONE FINGER");
+    else if (aw_trk) snprintf(lab, labn, "LOCKED - FINGER INTO THE BOX");
+    else snprintf(lab, labn, "POINT ONE FINGER, HOLD STILL");
     *lab_col = fresh && aw_digit >= 0 ? PAPP_RGB565(90, 255, 160) : fresh && aw_digit < -1 ? PAPP_RGB565(255, 200, 80)
              : pen ? PAPP_RGB565(255, 220, 60) : PAPP_RGB565(200, 200, 200);
 }
