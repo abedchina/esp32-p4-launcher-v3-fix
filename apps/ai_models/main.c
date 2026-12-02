@@ -727,6 +727,23 @@ int main(int argc, char **argv)
             px = papp_disp_lock(s, &stride);
             draw_message("LOADING...", cur->name);
             papp_disp_present(s);
+            if (cur->task == TASK_AIRWRITE) {           /* hand detector + digit model (airwrite.c) */
+                int e = airwrite_load();
+                if (e < 0) {
+                    ai_unload_all();
+                    px = papp_disp_lock(s, &stride);
+                    draw_message(e == -2 ? "UPDATE THE LAUNCHER" : "CANNOT LOAD MODEL", e == -2 ? "SETTINGS - UPDATE (0.32 OR NEWER)" : cur->file);
+                    papp_disp_present(s);
+                    papp_delay_ms(2500);
+                    continue;
+                }
+                ai_us = 0; ai_state = 0; ai_run_flag = true;
+                papp_thread_cfg_t tc = { .name = "ai", .stack_size = 16384, .prio = PAPP_PRIO_LOW, .core = 1 };
+                th = papp_thread_create(airwrite_thread, NULL, &tc);
+                if (!th) { tc.flags |= PAPP_THREAD_STACK_PSRAM; th = papp_thread_create(airwrite_thread, NULL, &tc); }
+                screen = RUN;
+                continue;
+            }
             if (cur->task >= TASK_HANDS) {              /* detector + landmark model */
                 int e = pose_load();
                 if (e < 0) {
@@ -809,11 +826,9 @@ int main(int argc, char **argv)
                 uint16_t *row = &px[y * stride];
                 for (int a = 0, b = W - 1; a < b; a++, b--) { uint16_t t = row[a]; row[a] = row[b]; row[b] = t; }
             }
-        int64_t frame_t = papp_time_us();
-        if (cur->task == TASK_AIRWRITE) airwrite_frame(px, stride, frame_t);   /* fingertip tracker, every frame */
         if (ai_state == 0) {                     /* hand the AI thread a copy of this frame */
             for (int y = 0; y < H; y++) memcpy(&ai_frame[y * W], &px[y * stride], W * 2);
-            pose_frame_t = frame_t;
+            pose_frame_t = papp_time_us();
             ai_state = 1;
         }
         /* results */
@@ -830,7 +845,8 @@ int main(int argc, char **argv)
         }
         if (cur->task >= TASK_HANDS) {
             uint16_t lc;
-            pose_draw(b, sizeof b, &lc);
+            if (cur->task == TASK_AIRWRITE) airwrite_draw(b, sizeof b, &lc);
+            else pose_draw(b, sizeof b, &lc);
             rect(0, H - 64, W, 64, 0x0000, 16);
             text_c(H - 52, b, lc, strlen(b) > 16 ? 3 : 5);
         } else {

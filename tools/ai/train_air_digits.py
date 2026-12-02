@@ -1,9 +1,9 @@
-"""Air Writing model for AI Models: hand tracking (the Finger Counter models) + a digit CNN.
+"""Air Writing model for AI Models: Espressif's hand detector for the P4 + a digit CNN.
 
-    C:\\ecm\\ai\\v311\\Scripts\\python.exe train_air_digits.py <out dir> [--hands <dir with finger_counter.*>] [--epochs 6]
+    C:\\ecm\\ai\\v311\\Scripts\\python.exe train_air_digits.py <out dir> [--hand <espdet_pico_224_224_hand.espdl>] [--epochs 6]
 
-Writes <out>/air_writing.espdl + .lm (MediaPipe palm detector + hand landmarks, copied from the
-Finger Counter model), <out>/air_writing.dig (28x28x1 int8 digit classifier, ESP-DL) and
+Writes <out>/air_writing.espdl (esp-dl hand_detect: ESPDet-Pico 224x224 from models/p4 of the
+espressif/hand_detect component, ~45 ms on the P4), <out>/air_writing.dig (28x28x1 int8 digit classifier, ESP-DL) and
 <out>/air_writing.txt (task=airwrite). Upload them with upload_model.py <out>/air_writing.
 
 The CNN learns MNIST (0..1 input, white on black) with augmentation for thick / thin / tilted digits.
@@ -126,7 +126,7 @@ def augment(x):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('out')
-    ap.add_argument('--hands', default=r'C:\ecm\ai\mp_out')
+    ap.add_argument('--hand', required=True, help='espdet_pico_224_224_hand.espdl from espressif/hand_detect (models/p4)')
     ap.add_argument('--epochs', type=int, default=6)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -187,12 +187,11 @@ def main():
         if os.path.exists(p):
             os.remove(p)
 
-    for ext in ('.espdl', '.lm'):
-        shutil.copyfile(os.path.join(a.hands, 'finger_counter' + ext), os.path.join(a.out, 'air_writing' + ext))
+    shutil.copyfile(a.hand, os.path.join(a.out, 'air_writing.espdl'))
     with open(os.path.join(a.out, 'air_writing.txt'), 'w', encoding='utf-8', newline='\n') as t:
-        t.write('name=Air Writing\ntask=airwrite\nlabels=0,1,2,3,4,5,6,7,8,9\nconf=0.5\nscale=0.0039215686\noffset=0\n')
+        t.write('name=Air Writing\ntask=airwrite\nlabels=0,1,2,3,4,5,6,7,8,9\nconf=0.35\nscale=0.0039215686\noffset=0\n')
     print('done:', ', '.join(f'{f} {os.path.getsize(os.path.join(a.out, f))}' for f in
-                             ('air_writing.espdl', 'air_writing.lm', 'air_writing.dig', 'air_writing.txt')))
+                             ('air_writing.espdl', 'air_writing.dig', 'air_writing.txt')))
 
 
 if __name__ == '__main__':
