@@ -114,7 +114,7 @@ static void btn_back(void)
 /* ══ models ══════════════════════════════════════════════════════════════ */
 typedef struct {
     char file[96], name[40], base[40], labels[MAXL][24];
-    int nlabels, task;          /* 0 yolo, 1 cls, 2 hands, 3 face, 4 airwrite */
+    int nlabels, task;          /* 0 yolo, 1 cls, 2 hands, 3 face, 4 digits */
     int mirror;                 /* 1 = picture flipped left-right (camera facing you) */
     float conf, scale, offset, closed, seconds;
 } model_t;
@@ -149,7 +149,7 @@ static bool load_desc(const char *path, model_t *m)
         if (!v) continue;
         *v++ = 0;
         if (!strcmp(line, "name")) snprintf(m->name, sizeof m->name, "%s", v);
-        else if (!strcmp(line, "task")) m->task = !strcmp(v, "cls") ? 1 : !strcmp(v, "hands") ? 2 : !strcmp(v, "face") ? 3 : !strcmp(v, "airwrite") ? 4 : 0;
+        else if (!strcmp(line, "task")) m->task = !strcmp(v, "cls") ? 1 : !strcmp(v, "hands") ? 2 : !strcmp(v, "face") ? 3 : !strcmp(v, "digits") ? 4 : 0;
         else if (!strcmp(line, "mirror")) m->mirror = atoi(v) ? 1 : 0;
         else if (!strcmp(line, "closed")) m->closed = strtof(v, NULL);
         else if (!strcmp(line, "seconds")) m->seconds = strtof(v, NULL);
@@ -161,7 +161,7 @@ static bool load_desc(const char *path, model_t *m)
                 snprintf(m->labels[m->nlabels++], 24, "%s", t);
     }
     fclose(f);
-    if (m->mirror < 0) m->mirror = m->task == 4;         /* Air Writing: like a mirror by default */
+    if (m->mirror < 0) m->mirror = 0;                   /* mirror=1 in the .txt flips the picture left-right */
     return true;
 }
 
@@ -333,7 +333,7 @@ static int ai_thread(void *arg)
 }
 
 #include "pose.c"
-#include "airwrite.c"
+#include "digits.c"
 
 /* ══ screens ═════════════════════════════════════════════════════════════ */
 static const uint16_t COLS[] = { 0x07E0, 0xF81F, 0xFFE0, 0x07FF, 0xFD20, 0x801F, 0xF800, 0x041F };
@@ -608,8 +608,8 @@ static bool fetch_model(const papp_if_net_t *net, const remote_t *r, papp_surfac
     char path[128];
     snprintf(path, sizeof path, MODELS "/%s.txt", r->base);
     if (r->txt_url[0]) http_get(net, r->txt_url, path, NULL, 0, NULL, NULL);   /* the description (optional) */
-    /* the model's other parts: <base>.lm = landmark model (hands / face), <base>.dig = digit model (Air Writing) */
-    static const char *const parts[] = { "lm", "dig" };
+    /* the model's other parts: <base>.lm = landmark model (hands / face) */
+    static const char *const parts[] = { "lm" };
     char *ext = strstr(r->url, ".espdl");
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0] && ext; i++) {
         char part_name[80], part_url[200];
@@ -727,8 +727,8 @@ int main(int argc, char **argv)
             px = papp_disp_lock(s, &stride);
             draw_message("LOADING...", cur->name);
             papp_disp_present(s);
-            if (cur->task == TASK_AIRWRITE) {           /* hand detector + digit model (airwrite.c) */
-                int e = airwrite_load();
+            if (cur->task == TASK_DIGITS) {             /* number on paper (digits.c) */
+                int e = digits_load();
                 if (e < 0) {
                     ai_unload_all();
                     px = papp_disp_lock(s, &stride);
@@ -739,8 +739,8 @@ int main(int argc, char **argv)
                 }
                 ai_us = 0; ai_state = 0; ai_run_flag = true;
                 papp_thread_cfg_t tc = { .name = "ai", .stack_size = 16384, .prio = PAPP_PRIO_LOW, .core = 1 };
-                th = papp_thread_create(airwrite_thread, NULL, &tc);
-                if (!th) { tc.flags |= PAPP_THREAD_STACK_PSRAM; th = papp_thread_create(airwrite_thread, NULL, &tc); }
+                th = papp_thread_create(digits_thread, NULL, &tc);
+                if (!th) { tc.flags |= PAPP_THREAD_STACK_PSRAM; th = papp_thread_create(digits_thread, NULL, &tc); }
                 screen = RUN;
                 continue;
             }
@@ -805,7 +805,6 @@ int main(int argc, char **argv)
             screen = LIST;
             continue;
         }
-        if (tap && cur->task == TASK_AIRWRITE) airwrite_touch(tx, ty);
         papp_cam_info_t ci;
         cam->info(&ci);
         px = papp_disp_lock(s, &stride);
@@ -845,7 +844,7 @@ int main(int argc, char **argv)
         }
         if (cur->task >= TASK_HANDS) {
             uint16_t lc;
-            if (cur->task == TASK_AIRWRITE) airwrite_draw(b, sizeof b, &lc);
+            if (cur->task == TASK_DIGITS) digits_draw(b, sizeof b, &lc);
             else pose_draw(b, sizeof b, &lc);
             rect(0, H - 64, W, 64, 0x0000, 16);
             text_c(H - 52, b, lc, strlen(b) > 16 ? 3 : 5);

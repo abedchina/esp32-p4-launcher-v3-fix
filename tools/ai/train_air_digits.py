@@ -1,14 +1,14 @@
-"""Air Writing model for AI Models: Espressif's hand detector for the P4 + a digit CNN.
+"""Digit Reader model for AI Models: a digit CNN that reads numbers written on paper (task=digits).
 
-    C:\\ecm\\ai\\v311\\Scripts\\python.exe train_air_digits.py <out dir> [--hand <espdet_pico_224_224_hand.espdl>] [--epochs 6]
+    C:\\ecm\\ai\\v311\\Scripts\\python.exe train_air_digits.py <out dir> [--epochs 6]
 
-Writes <out>/air_writing.espdl (esp-dl hand_detect: ESPDet-Pico 224x224 from models/p4 of the
-espressif/hand_detect component, ~45 ms on the P4), <out>/air_writing.dig (28x28x1 int8 digit classifier, ESP-DL) and
-<out>/air_writing.txt (task=airwrite). Upload them with upload_model.py <out>/air_writing.
+Writes <out>/digit_reader.espdl (28x28x1 int8 digit classifier, ESP-DL) and <out>/digit_reader.txt.
+Upload them with upload_model.py <out>/digit_reader. The app (apps/ai_models/digits.c) cuts every
+digit out of the camera picture and draws it into 28x28 like MNIST.
 
 The CNN learns MNIST (0..1 input, white on black) with augmentation for thick / thin / tilted digits.
-render() is the same drawing the app does on the P4 (apps/ai_models/airwrite.c): strokes fitted into
-a 20x20 box, ~2.4 px wide lines, centre of mass moved to the middle - like MNIST was made.
+render() draws digits from strokes the MNIST way (20x20 box, ~2.4 px lines, centre of mass in the
+middle) for a check of the model on digits that are not from MNIST.
 """
 import argparse, math, os, shutil, sys
 import numpy as np
@@ -19,7 +19,7 @@ import torch.nn.functional as F
 S = 28
 
 
-# ── the drawing the P4 does (keep in step with airwrite.c) ────────────────────────────────────
+# ── digits from strokes, drawn the MNIST way ──────────────────────────────────────────────────
 def render(strokes, R=1.2):
     pts = np.concatenate([np.asarray(s, np.float32) for s in strokes])
     mn, mx = pts.min(0), pts.max(0)
@@ -126,7 +126,6 @@ def augment(x):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('out')
-    ap.add_argument('--hand', required=True, help='espdet_pico_224_224_hand.espdl from espressif/hand_detect (models/p4)')
     ap.add_argument('--epochs', type=int, default=6)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -172,7 +171,7 @@ def main():
     st = QuantizationSettingFactory.espdl_setting()
     calib = [xte[i] for i in range(0, 2560, 10)] + [x for x in xs]
     loader = torch.utils.data.DataLoader(calib, batch_size=1, shuffle=False)
-    dig = os.path.join(a.out, 'air_writing.dig')
+    dig = os.path.join(a.out, 'digit_reader.espdl')
     g = espdl_quantize_onnx(onnx_import_file=onx, espdl_export_file=dig, calib_dataloader=loader,
                             calib_steps=len(calib), input_shape=[1, 1, S, S], target='esp32p4', num_of_bits=8,
                             collate_fn=lambda b: b.to('cpu').reshape(1, 1, S, S), device='cpu', error_report=False,
@@ -182,16 +181,15 @@ def main():
     hit = sum(int(ex.forward(inputs=xte[i:i + 1])[0].argmax().item() == yte[i].item()) for i in range(n_q))
     hit_s = sum(int(ex.forward(inputs=xs[i:i + 1])[0].argmax().item() == strokes[i][0]) for i in range(len(xs)))
     print(f'int8: MNIST {hit}/{n_q}, drawn digits {hit_s}/{len(xs)}')
-    for f in ('air_writing.info', 'air_writing.json'):
+    for f in ('digit_reader.info', 'digit_reader.json'):
         p = os.path.join(a.out, f)
         if os.path.exists(p):
             os.remove(p)
 
-    shutil.copyfile(a.hand, os.path.join(a.out, 'air_writing.espdl'))
-    with open(os.path.join(a.out, 'air_writing.txt'), 'w', encoding='utf-8', newline='\n') as t:
-        t.write('name=Air Writing\ntask=airwrite\nlabels=0,1,2,3,4,5,6,7,8,9\nconf=0.35\nscale=0.0039215686\noffset=0\n')
+    with open(os.path.join(a.out, 'digit_reader.txt'), 'w', encoding='utf-8', newline='\n') as t:
+        t.write('name=Digit Reader\ntask=digits\nlabels=0,1,2,3,4,5,6,7,8,9\nconf=0.5\nscale=0.0039215686\noffset=0\n')
     print('done:', ', '.join(f'{f} {os.path.getsize(os.path.join(a.out, f))}' for f in
-                             ('air_writing.espdl', 'air_writing.dig', 'air_writing.txt')))
+                             ('digit_reader.espdl', 'digit_reader.txt')))
 
 
 if __name__ == '__main__':
