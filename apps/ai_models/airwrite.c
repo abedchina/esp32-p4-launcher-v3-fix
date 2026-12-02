@@ -279,22 +279,17 @@ static void aw_finish(void)                               /* hand the digit to t
 /* every camera frame (already mirrored), before it goes to the AI thread */
 static void airwrite_frame(const uint16_t *f, int stride, int64_t t)
 {
-    /* a new hand-model result. Not locked: lock on the index finger when a pointing hand was
-     * seen twice in a row at the same place (steady, so the old result still fits this frame).
+    /* a new hand-model result. Not locked: lock on the index finger of a pointing hand.
      * Locked: the hand model is ignored, the tracker keeps that finger until it is really gone. */
-    static float last_x, last_y;
-    static int last_ok;
     if (aw_nn_seq != aw_nn_used) {
         aw_nn_used = aw_nn_seq;
-        bool point = aw_nn_hand == 2;
-        if (!aw_trk && point && last_ok && hypotf(aw_nn_cx - last_x, aw_nn_cy - last_y) < 25) {
+        if (!aw_trk && aw_nn_hand == 2) {
             aw_tx = aw_nn_cx; aw_ty = aw_nn_cy;
             aw_ox = aw_nn_ox; aw_oy = aw_nn_oy;
             aw_grab(f, stride, aw_tx, aw_ty);
             aw_trk = 1; aw_lost = 0;
             papp_log("air writing: locked on the finger at %d,%d", (int)aw_tx, (int)aw_ty);
         }
-        last_ok = point; last_x = aw_nn_cx; last_y = aw_nn_cy;
     }
 
     bool was = aw_trk;
@@ -384,6 +379,11 @@ static void airwrite_draw(char *lab, int labn, uint16_t *lab_col)
     if (aw_trk) {
         uint16_t c = pen ? PAPP_RGB565(90, 255, 120) : 0xFFFF;
         frame_rect((int)x - 10, (int)y - 10, 21, 21, 3, c);
+    } else {                                              /* not locked yet: show what the hand model sees */
+        const pose_res_t *pr = &pres[pres_i];
+        if (pr->n)
+            for (int i = 0; i < 21; i++)
+                dot(pr->pt[0][i][0], pr->pt[0][i][1], i == 8 ? 6 : 3, i == 8 ? PAPP_RGB565(255, 220, 60) : PAPP_RGB565(120, 200, 255));
     }
 
     /* the number written so far */
@@ -413,7 +413,8 @@ static void airwrite_draw(char *lab, int labn, uint16_t *lab_col)
     else if (fresh && aw_digit == -3) snprintf(lab, labn, "TOO SMALL - WRITE BIGGER");
     else if (pen) snprintf(lab, labn, "WRITING...");
     else if (aw_trk) snprintf(lab, labn, "LOCKED - FINGER INTO THE BOX");
-    else snprintf(lab, labn, "POINT ONE FINGER, HOLD STILL");
+    else if (aw_nn_hand == 1) snprintf(lab, labn, "ONLY THE INDEX FINGER UP");
+    else snprintf(lab, labn, "NO HAND - WHOLE HAND IN VIEW");
     *lab_col = fresh && aw_digit >= 0 ? PAPP_RGB565(90, 255, 160) : fresh && aw_digit < -1 ? PAPP_RGB565(255, 200, 80)
              : pen ? PAPP_RGB565(255, 220, 60) : PAPP_RGB565(200, 200, 200);
 }
