@@ -5,6 +5,9 @@
  *   p4.camera.on()                            # live picture on the board's screen
  *   p4.camera.save("photo1")                  # /sd/zones/photo1.jpg (to look at) + photo1.ref (to compare)
  *   p4.camera.photos()                        # ['photo1', ...]
+ *   p4.zone.setup()                           # mark the place with a finger, photo (3, 2, 1), guard;
+ *                                             # ONE photo only: /sd/zones is emptied first
+ *   p4.zone.watch()                           # guard again with that photo and place
  *   p4.zone.watch("photo1")                   # the zone saved for photo1, or draw it now with a finger
  *   p4.zone.watch("photo1", 200, 150, 240, 180)   # x, y, w, h on the 640 x 480 picture (saved too)
  *   p4.zone.entered()                         # True ONCE each time something comes into the zone
@@ -52,6 +55,7 @@ static char s_save_name[32];
 
 static volatile int d_x0, d_y0, d_x1, d_y1;     /* the zone being drawn with a finger */
 static volatile bool d_down;
+static volatile int s_count;                    /* setup(): 3, 2, 1 before the photo (0 = none) */
 
 static inline int grey565(uint16_t p)
 {
@@ -169,12 +173,21 @@ void dm_zone_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uin
 {
     int64_t now = papp_time_us();
     if (s_drawing) {                                      /* draw the zone with a finger */
-        rect(0, 0, CW, 40, 0x0000);
-        text(10, 8, "DRAW THE ZONE WITH YOUR FINGER", PAPP_RGB565(255, 220, 60), 3);
+        rect(0, 0, CW, 66, 0x0000);
+        text(10, 6, "MARK THE DANGEROUS PLACE:", PAPP_RGB565(255, 220, 60), 3);
+        text(10, 38, "DRAG YOUR FINGER OVER IT ON THIS SCREEN", 0xFFFF, 2);
         if (d_down) {
             int x = d_x0 < d_x1 ? d_x0 : d_x1, y = d_y0 < d_y1 ? d_y0 : d_y1;
             frame4(rect, x, y, abs(d_x1 - d_x0), abs(d_y1 - d_y0), 4, PAPP_RGB565(255, 220, 60));
         }
+        return;
+    }
+    if (s_count > 0) {                                    /* setup(): photo in 3, 2, 1 */
+        frame4(rect, s_zx, s_zy, s_zw, s_zh, 4, PAPP_RGB565(255, 220, 60));
+        char b[40];
+        snprintf(b, sizeof b, "PHOTO IN %d - HANDS OUT", s_count);
+        rect(0, 0, CW, 44, 0x0000);
+        text(10, 8, b, PAPP_RGB565(255, 220, 60), 4);
         return;
     }
     if (!s_watch) return;
@@ -221,6 +234,7 @@ void dm_zone_stop(void)
 {
     s_watch = false;
     s_drawing = false;
+    s_count = 0;
     for (int i = 0; i < 100 && __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST); i++) papp_delay_ms(2);
     papp_free(s_ref);
     s_ref = NULL;
@@ -304,8 +318,8 @@ const mp_obj_module_t dm_p4_camera_module = { .base = { &mp_type_module }, .glob
 
 static mp_obj_t zone_watch(size_t n_args, const mp_obj_t *args)
 {
-    const char *name = check_name(args[0]);
-    if (n_args != 1 && n_args != 5) mp_raise_TypeError(MP_ERROR_TEXT("watch(\"photo1\") or watch(\"photo1\", x, y, w, h)"));
+    const char *name = n_args ? check_name(args[0]) : "zone";   /* watch() = the one setup() made */
+    if (n_args > 1 && n_args != 5) mp_raise_TypeError(MP_ERROR_TEXT("watch() or watch(\"photo1\", x, y, w, h)"));
     dm_zone_stop();
     uint8_t *g = papp_alloc(GW * GH, PAPP_MEM_ANY, 0);
     uint16_t *ref = papp_alloc(GW * GH * 2, PAPP_MEM_ANY, 0);
@@ -314,7 +328,7 @@ static mp_obj_t zone_watch(size_t n_args, const mp_obj_t *args)
     long n = g && ref ? read_file(path, g, GW * GH) : -1;
     if (n != GW * GH) {
         papp_free(g); papp_free(ref);
-        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("no photo '%s' - take it first: p4.camera.save(\"%s\")"), name, name);
+        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("no photo yet - mark the place first: p4.zone.setup()"));
     }
     for (int i = 0; i < GW * GH; i++) ref[i] = (uint16_t)(g[i] << 4);
     papp_free(g);
@@ -349,7 +363,57 @@ static mp_obj_t zone_watch(size_t n_args, const mp_obj_t *args)
     s_watch = true;
     return mp_const_none;
 }
-static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_watch_obj, 1, 5, zone_watch);
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_watch_obj, 0, 5, zone_watch);
+
+/* setup(name): 1. mark the dangerous place with a finger on the board's screen, 2. the board
+ * counts 3 (hands out of the picture) and takes the photo, 3. it guards. Saved for watch(name). */
+/* only ONE photo on the card: a new setup() removes everything in /sd/zones first */
+static void clear_zones(void)
+{
+    const papp_if_fs_t *fs = papp_fs();
+    if (!fs || fs->hdr.version < 2) return;
+    for (int pass = 0; pass < 4; pass++) {                /* removing while listing: list again */
+        papp_dir_t *d = fs->dir_open(ZDIR);
+        if (!d) return;
+        char names[16][64];
+        int n = 0;
+        papp_dirent_t e;
+        while (n < 16 && fs->dir_read(d, &e) == 1)
+            if (!e.is_dir) snprintf(names[n++], sizeof names[0], ZDIR "/%.50s", e.name);
+        fs->dir_close(d);
+        if (!n) return;
+        for (int i = 0; i < n; i++) fs->remove(names[i]);
+    }
+}
+
+static mp_obj_t zone_setup(size_t n_args, const mp_obj_t *args)
+{
+    mp_obj_t name_o = n_args ? args[0] : MP_OBJ_NEW_QSTR(MP_QSTR_zone);
+    check_name(name_o);
+    dm_zone_stop();
+    cam_on();
+    mp_printf(&mp_plat_print, "1. mark the dangerous place on the board's screen: drag your finger over it\n");
+    s_drawing = true;
+    while (s_drawing) { papp_delay_ms(20); mp_handle_pending(true); }
+    int x = s_zx, y = s_zy, w = s_zw, h = s_zh;
+    mp_printf(&mp_plat_print, "2. taking the photo - take your hand out of the picture\n");
+    for (int c = 3; c > 0; c--) {
+        s_count = c;
+        mp_printf(&mp_plat_print, "   %d...\n", c);
+        int64_t end = papp_time_us() + 1000000;
+        while (papp_time_us() < end) { papp_delay_ms(20); mp_handle_pending(true); }
+    }
+    s_count = 0;
+    clear_zones();
+    cam_save(name_o);
+    mp_obj_t a[5] = { name_o, MP_OBJ_NEW_SMALL_INT(x), MP_OBJ_NEW_SMALL_INT(y), MP_OBJ_NEW_SMALL_INT(w), MP_OBJ_NEW_SMALL_INT(h) };
+    zone_watch(5, a);
+    const char *name = mp_obj_str_get_str(name_o);
+    mp_printf(&mp_plat_print, n_args ? "3. guarding '%s' (next time p4.zone.watch(\"%s\") is enough)\n"
+                                     : "3. guarding (next time p4.zone.watch() is enough)\n", name, name);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_setup_obj, 0, 1, zone_setup);
 
 static void need_watch(void)
 {
@@ -397,6 +461,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(zone_stop_obj, zone_stop_py);
 
 static const mp_rom_map_elem_t zone_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_zone) },
+    { MP_ROM_QSTR(MP_QSTR_setup), MP_ROM_PTR(&zone_setup_obj) },
     { MP_ROM_QSTR(MP_QSTR_watch), MP_ROM_PTR(&zone_watch_obj) },
     { MP_ROM_QSTR(MP_QSTR_inside), MP_ROM_PTR(&zone_inside_obj) },
     { MP_ROM_QSTR(MP_QSTR_entered), MP_ROM_PTR(&zone_entered_obj) },
