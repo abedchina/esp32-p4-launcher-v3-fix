@@ -187,9 +187,14 @@ static bool place_ok(const uint16_t *px, int stride)
     return ok;
 }
 
+#define GUARD_OUT_US 2500000                    /* a person counts as gone after 2.5 s not seen in the zone:
+                                                 * the model misses a bending / turning child now and then */
+static int64_t s_last_hit_t;
+
 static void guard_frame(const uint16_t *px, int stride)
 {
     int64_t now = papp_time_us();
+    if (s_in && s_place == 1 && now - s_last_hit_t > GUARD_OUT_US) { s_in = false; s_ev_out++; }
     if (now - s_place_t > 700000) {                       /* the camera's place, ~1.5 times a second */
         s_place_t = now;
         int ok = place_ok(px, stride);
@@ -215,8 +220,10 @@ static void guard_frame(const uint16_t *px, int stride)
         float fx = b[i][0] + b[i][2] / 2, fy = b[i][1] + b[i][3];   /* the feet: bottom middle */
         if (fx >= zx && fx < zx + s_zw && fy >= zy && fy < zy + s_zh + 12) hit = true;
     }
-    if (hit) { s_quiet = 0; if (++s_hit >= 2 && !s_in) { s_in = true; s_ev_in++; } }
-    else { s_hit = 0; if (s_in && ++s_quiet >= 4) { s_in = false; s_ev_out++; } }
+    if (hit) {                                            /* in: 2 results in a row; one message per entry */
+        s_last_hit_t = now;
+        if (++s_hit >= 2 && !s_in) { s_in = true; s_ev_in++; }
+    } else s_hit = 0;                                     /* out: only after GUARD_OUT_US without it */
 }
 
 void dm_zone_frame(const uint16_t *px, int stride)
