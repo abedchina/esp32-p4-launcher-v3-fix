@@ -249,6 +249,7 @@ static int ui_thread(void *arg)
         int n = papp_disp_touch(s, &tp, 1);
         bool cam_on = dm_ai_active(), snd_on = !cam_on && dm_sound_active();
         bool camv = cam_on || snd_on;                               /* picture left, buttons + console right */
+        if (cam_on) dm_zone_touch(n > 0, tp.x, tp.y);              /* p4.zone: drawing the zone with a finger */
         if (n > 0 && !was) {
             if (tp.x > W - 56 && tp.y < 56) {                       /* X: leave Developer Mode */
                 dm_quit = true;
@@ -370,6 +371,7 @@ int main(int argc, char **argv)
                 if (pyexec_friendly_repl() != 0) break;
             }
         }
+        dm_zone_stop();                                             /* p4.zone off (before the camera) */
         dm_ai_stop();                                               /* model + camera off */
         dm_sound_stop();                                            /* microphone + sound model off */
         dm_machine_reset();                                         /* pins / buses off */

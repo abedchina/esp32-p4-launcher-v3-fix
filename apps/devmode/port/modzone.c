@@ -1,0 +1,409 @@
+/*
+ * p4.camera + p4.zone for Developer Mode: photos on the card and a guarded zone - no AI model.
+ *
+ *   import p4
+ *   p4.camera.on()                            # live picture on the board's screen
+ *   p4.camera.save("photo1")                  # /sd/zones/photo1.jpg (to look at) + photo1.ref (to compare)
+ *   p4.camera.photos()                        # ['photo1', ...]
+ *   p4.zone.watch("photo1")                   # the zone saved for photo1, or draw it now with a finger
+ *   p4.zone.watch("photo1", 200, 150, 240, 180)   # x, y, w, h on the 640 x 480 picture (saved too)
+ *   p4.zone.entered()                         # True ONCE each time something comes into the zone
+ *   p4.zone.inside()   p4.zone.left()   p4.zone.amount()    # amount = % of the zone that changed
+ *   p4.zone.sensitivity(50)                   # 0..100: higher = smaller changes count
+ *   p4.zone.stop()
+ *
+ * Inside the zone the live picture is compared with the photo (grey, 160 x 120 cells of 4 x 4
+ * pixels, the zone's overall light level evened out first), so ANY thing that comes in counts:
+ * a hand, a ball, a cat. The camera must not move after the photo. Slow light changes are
+ * followed while the zone is quiet. Everything that touches the camera runs in the screen
+ * thread: port/modp4.c calls dm_zone_frame() for every new frame and dm_zone_draw() on top.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "py/runtime.h"
+#include "py/mperrno.h"
+#include "papp/papp.h"
+#include "devmode.h"
+
+#define CW 640
+#define CH 480
+#define GW 160                                  /* compare grid: 4 x 4 pixels per cell */
+#define GH 120
+#define ZDIR "/sd/zones"
+#define IN_FRAMES  2                            /* frames with a change before "inside" */
+#define OUT_FRAMES 8                            /* quiet frames before "left" */
+
+static uint16_t *s_ref;                         /* the photo, grey * 16 (slowly follows the light) */
+static uint8_t s_mask[GW * GH];                 /* changed cells of the last frame (for the screen) */
+static volatile bool s_watch, s_drawing, s_busy;
+static volatile int s_zx, s_zy, s_zw, s_zh;
+static char s_name[32];
+static volatile int s_sens = 50;
+static volatile bool s_in;
+static int s_hit, s_quiet;
+static volatile uint32_t s_ev_in, s_ev_out;
+static uint32_t s_took_in, s_took_out;
+static volatile int s_amount10;                 /* changed part of the zone, 0.1 % */
+static int64_t s_big_since;                     /* most of the zone changed since: camera moved? */
+
+static volatile int s_save_req;                 /* 1 asked, 2 done, -1 failed */
+static char s_save_name[32];
+
+static volatile int d_x0, d_y0, d_x1, d_y1;     /* the zone being drawn with a finger */
+static volatile bool d_down;
+
+static inline int grey565(uint16_t p)
+{
+    return (((p >> 11) & 31) * 8 * 77 + ((p >> 5) & 63) * 4 * 150 + (p & 31) * 8 * 29) >> 8;
+}
+
+static inline int cell_grey(const uint16_t *px, int stride, int gx, int gy)
+{
+    const uint16_t *r1 = &px[(gy * 4 + 1) * stride + gx * 4], *r3 = &px[(gy * 4 + 3) * stride + gx * 4];
+    return (grey565(r1[1]) + grey565(r1[3]) + grey565(r3[1]) + grey565(r3[3])) >> 2;
+}
+
+static void path_of(const char *name, const char *ext, char *out, size_t n)
+{
+    snprintf(out, n, ZDIR "/%s.%s", name, ext);
+}
+
+static bool write_file(const char *path, const void *data, size_t len)
+{
+    const papp_if_fs_t *fs = papp_fs();
+    papp_file_t *f = fs ? fs->open(path, "wb") : NULL;
+    if (!f) return false;
+    bool ok = fs->write(f, data, len) == len;
+    fs->close(f);
+    return ok;
+}
+
+static long read_file(const char *path, void *data, size_t max)
+{
+    const papp_if_fs_t *fs = papp_fs();
+    papp_file_t *f = fs ? fs->open(path, "rb") : NULL;
+    if (!f) return -1;
+    long n = (long)fs->read(f, data, max);
+    fs->close(f);
+    return n;
+}
+
+/* ── screen thread ──────────────────────────────────────────────────────── */
+
+static void do_save(const uint16_t *px, int stride)
+{
+    char path[64];
+    bool ok = false;
+    const papp_if_cam_t *cam = papp_cam();
+    uint32_t max = 400 * 1024, seq = 0;
+    uint8_t *jpg = papp_alloc(max, PAPP_MEM_LARGE, 64);
+    uint8_t *g = papp_alloc(GW * GH, PAPP_MEM_ANY, 0);
+    if (cam && jpg && g) {
+        int n = cam->jpeg(jpg, max, &seq, 500);
+        path_of(s_save_name, "jpg", path, sizeof path);
+        ok = n > 0 && write_file(path, jpg, (size_t)n);
+        for (int y = 0; y < GH; y++)
+            for (int x = 0; x < GW; x++) g[y * GW + x] = (uint8_t)cell_grey(px, stride, x, y);
+        path_of(s_save_name, "ref", path, sizeof path);
+        ok = ok && write_file(path, g, GW * GH);
+    }
+    papp_free(jpg);
+    papp_free(g);
+    s_save_req = ok ? 2 : -1;
+}
+
+void dm_zone_frame(const uint16_t *px, int stride)
+{
+    __atomic_store_n(&s_busy, true, __ATOMIC_SEQ_CST);
+    if (s_save_req == 1) do_save(px, stride);
+    if (s_watch && !s_drawing && s_ref) {
+        int x0 = s_zx / 4, y0 = s_zy / 4, x1 = (s_zx + s_zw) / 4, y1 = (s_zy + s_zh) / 4;
+        if (x1 > GW) x1 = GW;
+        if (y1 > GH) y1 = GH;
+        static uint8_t cur[GW * GH];
+        long sc = 0, sr = 0, n = 0;
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                int c = cell_grey(px, stride, x, y);
+                cur[y * GW + x] = (uint8_t)c;
+                sc += c; sr += s_ref[y * GW + x] >> 4; n++;
+            }
+        if (n > 0) {
+            int off = (int)((sc - sr) / n);             /* the whole zone brighter / darker = light, not a thing */
+            int thr = 12 + (100 - s_sens) * 45 / 100, changed = 0;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++) {
+                    int d = cur[y * GW + x] - (s_ref[y * GW + x] >> 4) - off;
+                    bool ch = d > thr || d < -thr;
+                    s_mask[y * GW + x] = ch;
+                    changed += ch;
+                }
+            int need = (int)(n / 200) + 2;              /* 0.5 % of the zone: a small thing counts */
+            s_amount10 = (int)(changed * 1000 / n);
+            bool hit = changed >= need;
+            if (hit) { s_quiet = 0; if (++s_hit >= IN_FRAMES && !s_in) { s_in = true; s_ev_in++; } }
+            else { s_hit = 0; if (s_in && ++s_quiet >= OUT_FRAMES) { s_in = false; s_ev_out++; } }
+            if (!hit && !s_in)                          /* quiet: follow slow light changes */
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++) {
+                        int r = s_ref[y * GW + x];
+                        s_ref[y * GW + x] = (uint16_t)(r + (((cur[y * GW + x] << 4) - r) >> 6));
+                    }
+            int64_t now = papp_time_us();
+            if (s_amount10 < 600) s_big_since = 0;
+            else if (!s_big_since) s_big_since = now;
+        }
+    }
+    __atomic_store_n(&s_busy, false, __ATOMIC_SEQ_CST);
+}
+
+static void frame4(void (*rect)(int, int, int, int, uint16_t), int x, int y, int w, int h, int t, uint16_t c)
+{
+    if (w <= 0 || h <= 0) return;
+    rect(x, y, w, t, c); rect(x, y + h - t, w, t, c); rect(x, y, t, h, c); rect(x + w - t, y, t, h, c);
+}
+
+void dm_zone_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uint16_t),
+                  void (*text)(int, int, const char *, uint16_t, int))
+{
+    int64_t now = papp_time_us();
+    if (s_drawing) {                                      /* draw the zone with a finger */
+        rect(0, 0, CW, 40, 0x0000);
+        text(10, 8, "DRAW THE ZONE WITH YOUR FINGER", PAPP_RGB565(255, 220, 60), 3);
+        if (d_down) {
+            int x = d_x0 < d_x1 ? d_x0 : d_x1, y = d_y0 < d_y1 ? d_y0 : d_y1;
+            frame4(rect, x, y, abs(d_x1 - d_x0), abs(d_y1 - d_y0), 4, PAPP_RGB565(255, 220, 60));
+        }
+        return;
+    }
+    if (!s_watch) return;
+    if (s_big_since && now - s_big_since > 2000000 && s_ref) {   /* camera moved? show the photo to line up */
+        for (int y = 0; y < CH; y += 2)
+            for (int x = (y >> 1) & 1; x < CW; x += 2) {
+                int g = s_ref[(y / 4) * GW + x / 4] >> 4;
+                px[y * stride + x] = (uint16_t)(((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3));
+            }
+        rect(0, 0, CW, 40, 0x0000);
+        text(10, 8, "CAMERA MOVED? LINE IT UP WITH THE PHOTO", PAPP_RGB565(255, 200, 60), 2);
+    }
+    int x0 = s_zx / 4, y0 = s_zy / 4, x1 = (s_zx + s_zw) / 4, y1 = (s_zy + s_zh) / 4;
+    for (int y = y0; y < y1 && y < GH; y++)               /* what changed: red dots */
+        for (int x = x0; x < x1 && x < GW; x++)
+            if (s_mask[y * GW + x]) rect(x * 4 + 1, y * 4 + 1, 2, 2, PAPP_RGB565(255, 40, 40));
+    bool in = s_in, blink = (now / 250000) & 1;
+    uint16_t c = in ? (blink ? PAPP_RGB565(255, 30, 30) : PAPP_RGB565(255, 255, 255)) : PAPP_RGB565(60, 230, 90);
+    frame4(rect, s_zx, s_zy, s_zw, s_zh, 4, c);
+    char b[48];
+    snprintf(b, sizeof b, in ? "ALARM! %s" : "ZONE %s", s_name);
+    rect(s_zx, s_zy - 26 < 0 ? s_zy : s_zy - 26, (int)strlen(b) * 12 + 10, 24, in ? PAPP_RGB565(200, 0, 0) : 0x0000);
+    text(s_zx + 5, (s_zy - 26 < 0 ? s_zy : s_zy - 26) + 5, b, 0xFFFF, 2);
+}
+
+/* touches on the picture (the UI thread) */
+void dm_zone_touch(bool down, int x, int y)
+{
+    if (!s_drawing) { d_down = false; return; }
+    if (down && x < CW && y < CH) {
+        if (!d_down) { d_x0 = x; d_y0 = y; d_down = true; }
+        d_x1 = x; d_y1 = y;
+    } else if (!down && d_down) {
+        d_down = false;
+        int zx = d_x0 < d_x1 ? d_x0 : d_x1, zy = d_y0 < d_y1 ? d_y0 : d_y1;
+        int zw = abs(d_x1 - d_x0), zh = abs(d_y1 - d_y0);
+        if (zw >= 24 && zh >= 24) { s_zx = zx; s_zy = zy; s_zw = zw; s_zh = zh; s_drawing = false; }
+    }
+}
+
+bool dm_zone_active(void) { return s_watch || s_drawing; }
+
+void dm_zone_stop(void)
+{
+    s_watch = false;
+    s_drawing = false;
+    for (int i = 0; i < 100 && __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST); i++) papp_delay_ms(2);
+    papp_free(s_ref);
+    s_ref = NULL;
+    s_in = false; s_hit = s_quiet = 0; s_amount10 = 0; s_big_since = 0;
+    s_ev_in = s_ev_out = 0; s_took_in = s_took_out = 0;
+    memset(s_mask, 0, sizeof s_mask);
+}
+
+/* ── Python ─────────────────────────────────────────────────────────────── */
+
+static const char *check_name(mp_obj_t o)
+{
+    const char *n = mp_obj_str_get_str(o);
+    size_t l = strlen(n);
+    bool ok = l > 0 && l < sizeof s_name;
+    for (size_t i = 0; i < l && ok; i++) {
+        char c = n[i];
+        ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    }
+    if (!ok) mp_raise_ValueError(MP_ERROR_TEXT("a photo name is letters, digits, _ and - (up to 31), e.g. \"photo1\""));
+    return n;
+}
+
+static int64_t s_cam_since;                     /* when this camera.on() started the camera */
+#define WARM_US 3000000                         /* the camera sets its brightness in the first seconds */
+
+static mp_obj_t cam_on(void)
+{
+    if (!papp_cam()) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.33 or newer)"));
+    if (!dm_ai_active()) s_cam_since = papp_time_us();
+    dm_cam_on();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(cam_on_obj, cam_on);
+
+static mp_obj_t cam_save(mp_obj_t name_o)
+{
+    const char *name = check_name(name_o);
+    cam_on();
+    while (papp_time_us() - s_cam_since < WARM_US) { papp_delay_ms(20); mp_handle_pending(true); }   /* not a half-set picture */
+    const papp_if_fs_t *fs = papp_fs();
+    if (fs) fs->mkdir(ZDIR);
+    snprintf(s_save_name, sizeof s_save_name, "%s", name);
+    s_save_req = 1;
+    int64_t end = papp_time_us() + 6000000;               /* the first picture after on() takes a moment */
+    while (s_save_req == 1 && papp_time_us() < end) { papp_delay_ms(20); mp_handle_pending(true); }
+    int r = s_save_req;
+    s_save_req = 0;
+    if (r != 2) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("could not take the photo - is the USB camera connected?"));
+    char path[64];
+    path_of(name, "jpg", path, sizeof path);
+    return mp_obj_new_str(path, strlen(path));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(cam_save_obj, cam_save);
+
+static mp_obj_t cam_photos(void)
+{
+    mp_obj_t list = mp_obj_new_list(0, NULL);
+    const papp_if_fs_t *fs = papp_fs();
+    papp_dir_t *d = fs && fs->hdr.version >= 2 ? fs->dir_open(ZDIR) : NULL;
+    if (!d) return list;
+    papp_dirent_t e;
+    while (fs->dir_read(d, &e) == 1) {
+        size_t l = strlen(e.name);
+        if (!e.is_dir && l > 4 && !strcmp(e.name + l - 4, ".ref"))
+            mp_obj_list_append(list, mp_obj_new_str(e.name, l - 4));
+    }
+    fs->dir_close(d);
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(cam_photos_obj, cam_photos);
+
+static const mp_rom_map_elem_t cam_globals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_camera) },
+    { MP_ROM_QSTR(MP_QSTR_on), MP_ROM_PTR(&cam_on_obj) },
+    { MP_ROM_QSTR(MP_QSTR_save), MP_ROM_PTR(&cam_save_obj) },
+    { MP_ROM_QSTR(MP_QSTR_photos), MP_ROM_PTR(&cam_photos_obj) },
+};
+static MP_DEFINE_CONST_DICT(cam_globals, cam_globals_table);
+const mp_obj_module_t dm_p4_camera_module = { .base = { &mp_type_module }, .globals = (mp_obj_dict_t *)&cam_globals };
+
+static mp_obj_t zone_watch(size_t n_args, const mp_obj_t *args)
+{
+    const char *name = check_name(args[0]);
+    if (n_args != 1 && n_args != 5) mp_raise_TypeError(MP_ERROR_TEXT("watch(\"photo1\") or watch(\"photo1\", x, y, w, h)"));
+    dm_zone_stop();
+    uint8_t *g = papp_alloc(GW * GH, PAPP_MEM_ANY, 0);
+    uint16_t *ref = papp_alloc(GW * GH * 2, PAPP_MEM_ANY, 0);
+    char path[64];
+    path_of(name, "ref", path, sizeof path);
+    long n = g && ref ? read_file(path, g, GW * GH) : -1;
+    if (n != GW * GH) {
+        papp_free(g); papp_free(ref);
+        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("no photo '%s' - take it first: p4.camera.save(\"%s\")"), name, name);
+    }
+    for (int i = 0; i < GW * GH; i++) ref[i] = (uint16_t)(g[i] << 4);
+    papp_free(g);
+    snprintf(s_name, sizeof s_name, "%s", name);
+    path_of(name, "txt", path, sizeof path);
+    int x = 0, y = 0, w = 0, h = 0;
+    if (n_args == 5) {
+        x = mp_obj_get_int(args[1]); y = mp_obj_get_int(args[2]); w = mp_obj_get_int(args[3]); h = mp_obj_get_int(args[4]);
+    } else {
+        char t[64] = "";
+        long k = read_file(path, t, sizeof t - 1);
+        if (k > 0) { t[k] = 0; sscanf(t, "%d %d %d %d", &x, &y, &w, &h); }
+    }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > CW) w = CW - x;
+    if (y + h > CH) h = CH - y;
+    dm_cam_on();
+    if (w < 8 || h < 8) {                                 /* no zone yet: draw it on the screen */
+        if (n_args == 5) { papp_free(ref); mp_raise_ValueError(MP_ERROR_TEXT("the zone must be inside the 640 x 480 picture")); }
+        mp_printf(&mp_plat_print, "draw the zone on the board's screen with your finger...\n");
+        s_drawing = true;
+        while (s_drawing) { papp_delay_ms(20); mp_handle_pending(true); }
+        x = s_zx; y = s_zy; w = s_zw; h = s_zh;
+        mp_printf(&mp_plat_print, "zone %d %d %d %d saved for %s\n", x, y, w, h, name);
+    }
+    char t[48];
+    int tl = snprintf(t, sizeof t, "%d %d %d %d\n", x, y, w, h);
+    write_file(path, t, (size_t)tl);                      /* next time watch("name") finds it */
+    s_zx = x; s_zy = y; s_zw = w; s_zh = h;
+    s_ref = ref;
+    s_watch = true;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_watch_obj, 1, 5, zone_watch);
+
+static void need_watch(void)
+{
+    if (!s_watch) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("start first: p4.zone.watch(\"photo1\")"));
+}
+
+static mp_obj_t zone_inside(void) { need_watch(); return mp_obj_new_bool(s_in); }
+static MP_DEFINE_CONST_FUN_OBJ_0(zone_inside_obj, zone_inside);
+
+static mp_obj_t zone_entered(void)
+{
+    need_watch();
+    uint32_t e = s_ev_in;
+    if (e == s_took_in) return mp_const_false;
+    s_took_in = e;
+    return mp_const_true;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zone_entered_obj, zone_entered);
+
+static mp_obj_t zone_left(void)
+{
+    need_watch();
+    uint32_t e = s_ev_out;
+    if (e == s_took_out) return mp_const_false;
+    s_took_out = e;
+    return mp_const_true;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zone_left_obj, zone_left);
+
+static mp_obj_t zone_amount(void) { need_watch(); return mp_obj_new_float(s_amount10 / 10.0f); }
+static MP_DEFINE_CONST_FUN_OBJ_0(zone_amount_obj, zone_amount);
+
+static mp_obj_t zone_sensitivity(size_t n_args, const mp_obj_t *args)
+{
+    if (n_args) {
+        int v = mp_obj_get_int(args[0]);
+        s_sens = v < 0 ? 0 : v > 100 ? 100 : v;
+    }
+    return MP_OBJ_NEW_SMALL_INT(s_sens);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_sensitivity_obj, 0, 1, zone_sensitivity);
+
+static mp_obj_t zone_stop_py(void) { dm_zone_stop(); return mp_const_none; }
+static MP_DEFINE_CONST_FUN_OBJ_0(zone_stop_obj, zone_stop_py);
+
+static const mp_rom_map_elem_t zone_globals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_zone) },
+    { MP_ROM_QSTR(MP_QSTR_watch), MP_ROM_PTR(&zone_watch_obj) },
+    { MP_ROM_QSTR(MP_QSTR_inside), MP_ROM_PTR(&zone_inside_obj) },
+    { MP_ROM_QSTR(MP_QSTR_entered), MP_ROM_PTR(&zone_entered_obj) },
+    { MP_ROM_QSTR(MP_QSTR_left), MP_ROM_PTR(&zone_left_obj) },
+    { MP_ROM_QSTR(MP_QSTR_amount), MP_ROM_PTR(&zone_amount_obj) },
+    { MP_ROM_QSTR(MP_QSTR_sensitivity), MP_ROM_PTR(&zone_sensitivity_obj) },
+    { MP_ROM_QSTR(MP_QSTR_stop), MP_ROM_PTR(&zone_stop_obj) },
+};
+static MP_DEFINE_CONST_DICT(zone_globals, zone_globals_table);
+const mp_obj_module_t dm_p4_zone_module = { .base = { &mp_type_module }, .globals = (mp_obj_dict_t *)&zone_globals };

@@ -28,6 +28,16 @@ bool dm_ai_active(void);
 void dm_ai_stop(void);
 int  dm_ai_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uint16_t),
                 void (*text)(int, int, const char *, uint16_t, int));
+void dm_cam_on(void);                                   /* live camera without a model (p4.camera / p4.zone) */
+
+/* p4.camera + p4.zone (port/modzone.c): photos and a guarded zone, in the screen thread */
+void dm_zone_frame(const uint16_t *px, int stride);    /* every new camera frame */
+void dm_zone_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uint16_t),
+                  void (*text)(int, int, const char *, uint16_t, int));
+void dm_zone_touch(bool down, int x, int y);            /* finger on the picture (drawing the zone) */
+bool dm_zone_active(void);
+void dm_zone_stop(void);
+
 /* one AI service, several model slots: select + run + read must not mix between threads */
 void dm_ai_lock(void);
 void dm_ai_unlock(void);

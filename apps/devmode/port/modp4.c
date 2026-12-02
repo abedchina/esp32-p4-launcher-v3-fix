@@ -75,6 +75,20 @@ static uint32_t s_seq;
 
 bool dm_ai_active(void) { return s_loaded; }
 
+/* the live camera without a model (p4.camera / p4.zone): the screen thread shows it */
+#define TASK_CAMERA 9
+void dm_cam_on(void)
+{
+    if (__atomic_load_n(&s_loaded, __ATOMIC_SEQ_CST)) return;   /* a model's camera is on already */
+    cam = papp_cam();
+    if (!cam) return;
+    M.task = TASK_CAMERA;
+    M.nlabels = 0;
+    snprintf(M.name, sizeof M.name, "CAMERA");
+    s_res_n[0] = s_res_n[1] = 0;
+    __atomic_store_n(&s_loaded, true, __ATOMIC_SEQ_CST);
+}
+
 /* p4.ai (slots 0/1) and p4.sound (slot 2) share the launcher's AI service */
 static papp_mutex_t *s_ai_mutex;
 void dm_ai_lock(void)
@@ -502,6 +516,7 @@ void dm_ai_stop(void)
     memset(s_miss, 0, sizeof s_miss);
     for (int l = 0; l < MAXL; l++) { s_ev_in[l] = s_ev_out[l] = 0; s_took_in[l] = s_took_out[l] = 0; }
     s_zx = 0; s_zy = 0; s_zw = CW; s_zh = CH; s_zone_set = false;
+    if (dm_zone_active()) dm_cam_on();                         /* p4.zone keeps its camera */
 }
 
 /* "Hand Robot", "hand robot", "hand_robot", "hand_robot.espdl" -> "hand_robot": the file name,
@@ -854,10 +869,13 @@ static MP_DEFINE_CONST_DICT(ai_globals, ai_globals_table);
 static const mp_obj_module_t p4_ai_module = { .base = { &mp_type_module }, .globals = (mp_obj_dict_t *)&ai_globals };
 
 extern const mp_obj_module_t dm_p4_sound_module;               /* port/modsound.c */
+extern const mp_obj_module_t dm_p4_camera_module, dm_p4_zone_module;   /* port/modzone.c */
 static const mp_rom_map_elem_t p4_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_p4) },
     { MP_ROM_QSTR(MP_QSTR_ai), MP_ROM_PTR(&p4_ai_module) },
     { MP_ROM_QSTR(MP_QSTR_sound), MP_ROM_PTR(&dm_p4_sound_module) },
+    { MP_ROM_QSTR(MP_QSTR_camera), MP_ROM_PTR(&dm_p4_camera_module) },
+    { MP_ROM_QSTR(MP_QSTR_zone), MP_ROM_PTR(&dm_p4_zone_module) },
 };
 static MP_DEFINE_CONST_DICT(p4_globals, p4_globals_table);
 const mp_obj_module_t dm_module_p4 = { .base = { &mp_type_module }, .globals = (mp_obj_dict_t *)&p4_globals };
@@ -899,6 +917,7 @@ static int ai_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, ui
     int r = cam->frame(px, CW, CH, stride, &s_seq, 100);
     if (r < 0) { cam->close(); s_cam_open = false; return -1; }
     if (r != 1) return 0;
+    dm_zone_frame(px, stride);                            /* p4.camera.save / p4.zone (port/modzone.c) */
     if (s_state == 0 && s_frame) {                        /* hand the AI a copy of this frame */
         for (int y = 0; y < CH; y++) memcpy(&s_frame[y * CW], &px[y * stride], CW * 2);
         s_state = 1;
@@ -957,8 +976,10 @@ static int ai_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, ui
         }
         text(x + 6, y + 6, any ? "ZONE - INSIDE" : "ZONE", zc, 2);
     }
+    dm_zone_draw(px, stride, rect, text);
     char b[64];
     if (M.task == 1 && n) snprintf(b, sizeof b, "%s %d%%", M.labels[s_res[i0][0].cls % MAXL], (int)(s_res[i0][0].score * 100));
+    else if (M.task == TASK_CAMERA) snprintf(b, sizeof b, "CAMERA  (p4.camera / p4.zone)");
     else snprintf(b, sizeof b, "%s  AI %dMS  CONF %d%%", M.name, (int)s_ms, (int)(M.conf * 100 + 0.5f));
     rect(0, CH - 26, CW, 26, 0x0000);
     text(8, CH - 20, b, PAPP_RGB565(170, 255, 200), 2);
