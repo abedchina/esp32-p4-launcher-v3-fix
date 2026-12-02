@@ -77,9 +77,11 @@ static volatile float s_place_ncc;
 static uint32_t s_seen_seq;
 static float s_people[8][5];
 static volatile int s_np;
-#define AW 80                                   /* place check: 80 x 60 grey, shifts up to +-6 (48 px) */
+#define AW 80                                   /* place check: 80 x 60 grey, shifts up to +-10 (80 px) */
 #define AH 60
-#define ASH 6
+#define ASH 10
+static volatile int s_offx, s_offy;             /* how far the picture moved against the photo (px):
+                                                 * the zone moves with it, so it stays on the same spot */
 
 static inline int grey565(uint16_t p)
 {
@@ -178,7 +180,11 @@ static bool place_ok(const uint16_t *px, int stride)
             if (ncc > best) { best = ncc; bx = dx; by = dy; }
         }
     s_place_ncc = best;
-    return abs(bx) <= 1 && abs(by) <= 1 && best >= 0.5f;
+    /* a good match not at the edge of the search = the same view, maybe moved a little:
+     * the zone follows the picture (cur at y + dy shows what the photo has at y) */
+    bool ok = best >= 0.5f && abs(bx) < ASH && abs(by) < ASH;
+    if (ok) { s_offx = bx * (CW / AW); s_offy = by * (CH / AH); }
+    return ok;
 }
 
 static void guard_frame(const uint16_t *px, int stride)
@@ -204,9 +210,10 @@ static void guard_frame(const uint16_t *px, int stride)
         return;
     }
     bool hit = false;
+    int zx = s_zx + s_offx, zy = s_zy + s_offy;           /* the zone where the place is now */
     for (int i = 0; i < n; i++) {
         float fx = b[i][0] + b[i][2] / 2, fy = b[i][1] + b[i][3];   /* the feet: bottom middle */
-        if (fx >= s_zx && fx < s_zx + s_zw && fy >= s_zy && fy < s_zy + s_zh + 12) hit = true;
+        if (fx >= zx && fx < zx + s_zw && fy >= zy && fy < zy + s_zh + 12) hit = true;
     }
     if (hit) { s_quiet = 0; if (++s_hit >= 2 && !s_in) { s_in = true; s_ev_in++; } }
     else { s_hit = 0; if (s_in && ++s_quiet >= 4) { s_in = false; s_ev_out++; } }
@@ -326,7 +333,7 @@ void dm_zone_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uin
         bool in = s_in, blink = (now / 250000) & 1;
         uint16_t c = s_place != 1 ? PAPP_RGB565(150, 150, 150)
                    : in ? (blink ? PAPP_RGB565(255, 30, 30) : 0xFFFF) : PAPP_RGB565(60, 230, 90);
-        frame4(rect, s_zx, s_zy, s_zw, s_zh, 4, c);
+        frame4(rect, s_zx + s_offx, s_zy + s_offy, s_zw, s_zh, 4, c);   /* moved with the picture */
         const char *t = s_place < 0 ? "CHECKING THE CAMERA..." : s_place == 0 ? "CAMERA NOT IN PLACE - TURN IT BACK"
                       : in ? "ALARM! A PERSON IN THE ZONE" : "GUARDING";
         uint16_t bg = s_place == 0 ? PAPP_RGB565(160, 100, 0) : in ? PAPP_RGB565(200, 0, 0) : 0x0000;
@@ -379,7 +386,7 @@ void dm_zone_stop(void)
     s_watch = false;
     s_drawing = false;
     s_guard = false;
-    s_place = -1; s_place_votes = 0; s_np = 0;
+    s_place = -1; s_place_votes = 0; s_np = 0; s_offx = s_offy = 0;
     s_count = 0;
     for (int i = 0; i < 100 && __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST); i++) papp_delay_ms(2);
     papp_free(s_ref);
