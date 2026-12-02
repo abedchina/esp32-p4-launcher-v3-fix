@@ -284,7 +284,7 @@ typedef struct {
 /* ── AUDI interface ─────────────────────────────────────────────────────── */
 
 #define PAPP_IF_AUDI      PAPP_FOURCC('A', 'U', 'D', 'I')
-#define PAPP_IF_AUDI_VER  1
+#define PAPP_IF_AUDI_VER  2              /* v2 (launcher 0.34+): microphone */
 
 enum { PAPP_AUDIO_S16 = 1, PAPP_AUDIO_U8 = 2 };
 
@@ -318,6 +318,13 @@ typedef struct {
     void                 (*set_gain)(papp_audio_stream_t *s, int percent);  /* 0..100 */
     void                 (*clear)(papp_audio_stream_t *s);
     void                 (*stats)(papp_audio_stream_t *s, papp_audio_stats_t *out);
+    /* v2: the board's microphone, 16-bit mono, one app reader. rate 0 = output_rate()
+     * (no resampling, same clock as the speaker); gain 0..42 dB (30 = default).
+     * Closed at teardown. mic_read blocks up to timeout_ms, gives up on exit. */
+    bool                 (*mic_open)(uint32_t rate, int gain_db);   /* false: no mic, bad rate, busy */
+    void                 (*mic_close)(void);
+    size_t               (*mic_read)(int16_t *mono, size_t frames, uint32_t timeout_ms);
+    void                 (*mic_gain)(int db);
 } papp_if_audi_t;
 
 /* ── INPT interface ─────────────────────────────────────────────────────── */

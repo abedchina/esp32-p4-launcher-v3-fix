@@ -63,6 +63,34 @@ static void audi_stats(papp_audio_stream_t *s, papp_audio_stats_t *out)
     };
 }
 
+static bool audi_mic_open(uint32_t rate, int gain_db)
+{
+    SVC_ENTER();
+    bool ok = lx_audio_mic_open(rate ? (int)rate : lx_audio_output_rate(), gain_db);
+    SVC_LEAVE();
+    return ok;
+}
+
+static void audi_mic_close(void)
+{
+    SVC_ENTER();
+    lx_audio_mic_close();
+    SVC_LEAVE();
+}
+
+static size_t audi_mic_read(int16_t *mono, size_t frames, uint32_t timeout_ms)
+{
+    SVC_ENTER();
+    size_t n = lx_audio_mic_read(mono, frames, timeout_ms, &lx_svc_exit_flag);
+    SVC_LEAVE();
+    return n;
+}
+
+static void audi_mic_gain(int db)
+{
+    lx_audio_mic_gain(db);
+}
+
 const papp_if_audi_t lx_if_audi = {
     .hdr = { PAPP_IF_AUDI, PAPP_IF_AUDI_VER, sizeof(papp_if_audi_t) },
     .output_rate = audi_output_rate,
@@ -73,4 +101,8 @@ const papp_if_audi_t lx_if_audi = {
     .set_gain    = audi_set_gain,
     .clear       = audi_clear,
     .stats       = audi_stats,
+    .mic_open    = audi_mic_open,
+    .mic_close   = audi_mic_close,
+    .mic_read    = audi_mic_read,
+    .mic_gain    = audi_mic_gain,
 };

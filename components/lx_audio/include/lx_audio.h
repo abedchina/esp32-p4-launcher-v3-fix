@@ -48,6 +48,17 @@ void   lx_audio_set_gain(lx_audio_stream_t *s, int percent);   /* 0..100, per st
 void   lx_audio_clear(lx_audio_stream_t *s);                   /* drop queued audio  */
 void   lx_audio_stats(lx_audio_stream_t *s, lx_audio_stats_t *out);
 
+/* Microphone (bsp_mic_*): one reader at a time, 16-bit mono at `rate`
+ * (4000..48000; the codec rate divided by a whole number = averaging, any other
+ * rate = linear interpolation). Opening drops whatever was captured before. */
+#define LX_AUDIO_MIC_DEFAULT_DB 30
+bool   lx_audio_mic_present(void);
+bool   lx_audio_mic_open(int rate, int gain_db);   /* false: no mic, bad rate or already open */
+void   lx_audio_mic_close(void);                   /* also at app teardown; gain back to default */
+void   lx_audio_mic_gain(int db);                  /* 0..42 dB */
+/* Waits up to timeout_ms for `frames` samples; `abort` (may be NULL) is polled. */
+size_t lx_audio_mic_read(int16_t *mono, size_t frames, uint32_t timeout_ms, volatile bool *abort);
+
 #ifdef __cplusplus
 }
 #endif

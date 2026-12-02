@@ -98,6 +98,15 @@ void                 papp_audio_set_gain(papp_audio_stream_t *s, int percent);
 void                 papp_audio_clear(papp_audio_stream_t *s);
 void                 papp_audio_stats(papp_audio_stream_t *s, papp_audio_stats_t *out);
 
+/* Microphone (launcher 0.34+, boards with a mic): 16-bit mono samples.
+ * rate 0 = papp_audio_output_rate() (same clock as the speaker, no resampling);
+ * 16000 for speech models. gain 0..42 dB, 30 is a good start.
+ *   if (papp_mic_open(16000, 30)) { int16_t buf[320]; papp_mic_read(buf, 320, 100); } */
+bool   papp_mic_open(uint32_t rate, int gain_db);       /* false: no mic, bad rate, busy */
+void   papp_mic_close(void);
+size_t papp_mic_read(int16_t *mono, size_t frames, uint32_t timeout_ms);   /* samples read */
+void   papp_mic_gain(int db);
+
 /* ── Input ──────────────────────────────────────────────────────────────────
  * Poll state (papp_input_gamepad: standard layout, PAPP_BTN_*) or drain
  * events (key/button down/up, device added/removed). HOME belongs to the

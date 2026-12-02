@@ -103,6 +103,8 @@ static void mixer_task(void *arg)
     }
 }
 
+static SemaphoreHandle_t s_mic_lock;
+
 esp_err_t lx_audio_init(void)
 {
     if (s_lock) return ESP_OK;
@@ -110,6 +112,7 @@ esp_err_t lx_audio_init(void)
     if (s_rate <= 0) return ESP_ERR_INVALID_STATE;
     s_lock = xSemaphoreCreateMutex();
     s_wake = xSemaphoreCreateBinary();
+    s_mic_lock = xSemaphoreCreateMutex();
     if (xTaskCreatePinnedToCore(mixer_task, "lx_mixer", 3072, NULL, MIXER_PRIO, NULL, MIXER_CORE) != pdPASS)
         return ESP_ERR_NO_MEM;
     bsp_audio_volume(s_master);
@@ -281,4 +284,112 @@ void lx_audio_stats(lx_audio_stream_t *s, lx_audio_stats_t *out)
     out->capacity_frames = s->cap;
     out->underruns = s->underruns;
     out->played_frames = s->played;
+}
+
+/* ── Microphone ───────────────────────────────────────────────────────────── */
+
+#define MIC_BLOCK 240                       /* codec-rate samples per BSP read */
+
+static struct {
+    bool     open;
+    int      rate, div;                     /* div > 0: average div samples per output */
+    int32_t  acc;
+    int      cnt;
+    uint32_t step, frac;                    /* div == 0: 16.16 interpolation */
+    int16_t  prev, cur;
+    int16_t  src[MIC_BLOCK];
+    int      n, pos;
+    uint64_t read;
+} s_mic;
+
+bool lx_audio_mic_present(void)
+{
+    return s_mic_lock && bsp_mic_present();
+}
+
+bool lx_audio_mic_open(int rate, int gain_db)
+{
+    if (!lx_audio_mic_present() || rate < 4000 || rate > s_rate) return false;
+    xSemaphoreTake(s_mic_lock, portMAX_DELAY);
+    bool ok = !s_mic.open;
+    if (ok) {
+        s_mic = (typeof(s_mic)){
+            .open = true, .rate = rate,
+            .div = s_rate % rate == 0 ? s_rate / rate : 0,
+            .step = (uint32_t)(((uint64_t)s_rate << 16) / rate),
+            .frac = 0x10000,
+        };
+        bsp_mic_gain(gain_db);
+        bsp_mic_flush();
+        ESP_LOGI(TAG, "mic open %d Hz (%s), gain %d dB", rate, s_mic.div ? "average" : "interpolate", gain_db);
+    }
+    xSemaphoreGive(s_mic_lock);
+    return ok;
+}
+
+void lx_audio_mic_close(void)
+{
+    if (!s_mic_lock) return;
+    xSemaphoreTake(s_mic_lock, portMAX_DELAY);
+    if (s_mic.open) {
+        ESP_LOGI(TAG, "mic close: %llu samples read", (unsigned long long)s_mic.read);
+        s_mic.open = false;
+        bsp_mic_gain(LX_AUDIO_MIC_DEFAULT_DB);
+    }
+    xSemaphoreGive(s_mic_lock);
+}
+
+void lx_audio_mic_gain(int db)
+{
+    if (s_mic.open) bsp_mic_gain(db);
+}
+
+/* Makes sure a codec-rate sample is waiting in s_mic.src; false on timeout/abort. */
+static bool mic_fill(TickType_t start, TickType_t limit, volatile bool *abort)
+{
+    while (s_mic.pos >= s_mic.n) {
+        if (abort && *abort) return false;
+        TickType_t waited = xTaskGetTickCount() - start;
+        TickType_t left = limit > waited ? limit - waited : 0;
+        uint32_t ms = left * portTICK_PERIOD_MS;
+        size_t got = bsp_mic_read(s_mic.src, MIC_BLOCK, ms < 20 ? ms : 20);
+        s_mic.n = (int)got;
+        s_mic.pos = 0;
+        if (!got && !left) return false;
+    }
+    return true;
+}
+
+size_t lx_audio_mic_read(int16_t *mono, size_t frames, uint32_t timeout_ms, volatile bool *abort)
+{
+    if (!s_mic_lock || !mono) return 0;
+    TickType_t start = xTaskGetTickCount(), limit = pdMS_TO_TICKS(timeout_ms);
+    xSemaphoreTake(s_mic_lock, portMAX_DELAY);
+    size_t done = 0;
+    while (s_mic.open && done < frames) {
+        if (s_mic.div) {
+            while (s_mic.cnt < s_mic.div) {
+                if (!mic_fill(start, limit, abort)) goto out;
+                s_mic.acc += s_mic.src[s_mic.pos++];
+                s_mic.cnt++;
+            }
+            mono[done++] = (int16_t)(s_mic.acc / s_mic.div);
+            s_mic.acc = 0;
+            s_mic.cnt = 0;
+        } else {
+            while (s_mic.frac >= 0x10000) {
+                if (!mic_fill(start, limit, abort)) goto out;
+                s_mic.prev = s_mic.cur;
+                s_mic.cur = s_mic.src[s_mic.pos++];
+                s_mic.frac -= 0x10000;
+            }
+            int32_t t = s_mic.frac >> 1;
+            mono[done++] = (int16_t)(s_mic.prev + (((s_mic.cur - s_mic.prev) * t) >> 15));
+            s_mic.frac += s_mic.step;
+        }
+    }
+out:
+    s_mic.read += done;
+    xSemaphoreGive(s_mic_lock);
+    return done;
 }

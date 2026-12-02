@@ -89,6 +89,15 @@ int       bsp_audio_rate(void);
 size_t    bsp_audio_write(const int16_t *stereo, size_t frames, uint32_t timeout_ms);
 void      bsp_audio_volume(int percent);          /* 0 = mute                    */
 
+/* Microphone: the codec's ADC on the same I2S bus, so it runs at bsp_audio_rate()
+ * on the output's clock (no drift between the two). 16-bit mono. Boards without a
+ * microphone keep the weak defaults (bsp_mic_present() false, reads return 0). */
+bool      bsp_mic_present(void);
+/* Blocks until `frames` samples arrived or timeout_ms passes; returns samples read. */
+size_t    bsp_mic_read(int16_t *mono, size_t frames, uint32_t timeout_ms);
+void      bsp_mic_flush(void);                    /* drop what was captured so far */
+void      bsp_mic_gain(int db);                   /* 0..42 dB analog gain         */
+
 /* ── Buttons and analog inputs ─────────────────────────────────────────────
  * Buttons on the board (or an add-on found at init), decoded into the
  * standard gamepad layout: the same bits as PAPP_BTN_* in papp_abi.h.

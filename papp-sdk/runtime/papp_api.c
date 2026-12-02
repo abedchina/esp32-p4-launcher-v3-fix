@@ -10,7 +10,7 @@ papp_import_t __papp_imports[] = {
     { PAPP_IF_MEM, PAPP_IF_MEM_VER, PAPP_IMPORT_REQUIRED, 0 },
     { PAPP_IF_FS,  1,  PAPP_IMPORT_OPTIONAL, 0 },          /* v2 functions checked at call */
     { PAPP_IF_DISP, PAPP_IF_DISP_VER, PAPP_IMPORT_OPTIONAL, 0 },
-    { PAPP_IF_AUDI, PAPP_IF_AUDI_VER, PAPP_IMPORT_OPTIONAL, 0 },
+    { PAPP_IF_AUDI, 1, PAPP_IMPORT_OPTIONAL, 0 },          /* v2 (mic) functions checked at call */
     { PAPP_IF_INPT, 1, PAPP_IMPORT_OPTIONAL, 0 },          /* v2 functions checked at call */
     { PAPP_IF_THRD, PAPP_IF_THRD_VER, PAPP_IMPORT_OPTIONAL, 0 },
     { PAPP_IF_UI, 1, PAPP_IMPORT_OPTIONAL, 0 },              /* v2 functions checked at call */
@@ -110,6 +110,15 @@ void   papp_audio_pause(papp_audio_stream_t *s, bool pause)    { AUDI->pause(s, 
 void   papp_audio_set_gain(papp_audio_stream_t *s, int percent) { AUDI->set_gain(s, percent); }
 void   papp_audio_clear(papp_audio_stream_t *s)                { AUDI->clear(s); }
 void   papp_audio_stats(papp_audio_stream_t *s, papp_audio_stats_t *out) { AUDI->stats(s, out); }
+
+#define AUDI_MIC (AUDI && AUDI->hdr.version >= 2)
+bool   papp_mic_open(uint32_t rate, int gain_db) { return AUDI_MIC && AUDI->mic_open(rate, gain_db); }
+void   papp_mic_close(void)                      { if (AUDI_MIC) AUDI->mic_close(); }
+size_t papp_mic_read(int16_t *mono, size_t frames, uint32_t timeout_ms)
+{
+    return AUDI_MIC ? AUDI->mic_read(mono, frames, timeout_ms) : 0;
+}
+void   papp_mic_gain(int db)                     { if (AUDI_MIC) AUDI->mic_gain(db); }
 
 const papp_if_inpt_t *papp_if_inpt(void) { return INPT; }
 

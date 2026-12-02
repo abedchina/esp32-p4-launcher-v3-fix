@@ -567,6 +567,7 @@ void lx_svc_end_run(uint32_t *leaked_allocs, uint32_t *leaked_bytes, uint32_t *l
         if (s_dirs[i]) { closedir(s_dirs[i]); s_dirs[i] = NULL; }
     lx_comp_destroy_all();      /* surfaces, streams and sync objects go */
     lx_audio_close_all();       /* with the app; not counted as leaks    */
+    lx_audio_mic_close();       /* reads give up on the exit flag */
     lx_thrd_end_run();
     lx_svc_net_end_run();       /* after the threads: none of them is in a call */
     lx_svc_ble_end_run();       /* advertising, connections, GATT table, host */

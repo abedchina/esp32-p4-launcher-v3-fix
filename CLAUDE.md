@@ -28,7 +28,10 @@ components/lx_devlink/    DevLink: framed protocol over USB-Serial-JTAG (devlink
 components/lx_common/     crc32, launcher version
 components/lx_gfx/        software drawing + 8x16 font for launcher screens (rotation-aware)
 components/lx_comp/       compositor: app surfaces → PPA scale/rotate → panel; launcher screens draw via it
-components/lx_audio/      audio engine: per-stream rings → resample → mix → BSP codec (fixed rate)
+components/lx_audio/      audio engine: per-stream rings → resample → mix → BSP codec (fixed rate);
+                          mic (lx_audio_mic_*, AUDI v2 / papp_mic_*, launcher 0.34+): bsp_mic_* = ES8311 ADC on I2S0 RX
+                          (full duplex with the speaker, left slot; Guition boards), weak "no mic" defaults elsewhere.
+                          apps/megaphone = mic live on the speaker (echo/robot/gate, feedback guard)
 components/lx_ui/         launcher-drawn screens for apps: content browser (pick_file) + message box; UI v4 wifi() = Wi-Fi picker
                           (scan list, password keyboard, joins with lx_net_connect = saved to wifi.txt; lx_net_restore on fail/cancel)
 components/lx_input/      input manager: USB HID gamepads/keyboards, XInput (Xbox 360) pads (lx_input_xinput) + board buttons (merged into P1) → players + event queue; HOME chord;
