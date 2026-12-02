@@ -8,12 +8,14 @@
  *   MNIST (20x20 box, centre of mass in the middle) -> the model.
  * Mirror: each digit is also read flipped; whichever way reads more surely over the last frames
  * wins (a camera that sends a mirror picture works too, and the order of the digits flips with it).
- * The number is shown when two frames in a row agree. Everything runs on the AI thread
+ * Only digits on paper count (bright, even ring around them), of about the same height, each at
+ * least DG_SURE % sure; the number is shown when three frames in a row agree. Everything runs on the AI thread
  * (digits_thread) except digits_draw.
  */
 #define TASK_DIGITS 4
 #define DG_MAX  8                      /* digits in one number */
 #define DG_S    28
+#define DG_SURE 70                     /* % a digit needs to count */
 #define DG_X0   60                     /* the reading box (camera pixels) */
 #define DG_Y0   110
 #define DG_X1   580
@@ -162,6 +164,28 @@ static int dg_classify(const uint16_t *img, int *pct)
     return best;
 }
 
+/* is this digit written on paper? The ring around it (no ink) must be bright and even, and the
+ * ink clearly darker. A cable on the ceiling or an edge in the room fails this. */
+static bool dg_paper(const int *b)
+{
+    int h = b[3] - b[1] + 1, m = h / 3 + 3;
+    int x0 = b[0] - m < 0 ? 0 : b[0] - m, x1 = b[2] + m >= RW ? RW - 1 : b[2] + m;
+    int y0 = b[1] - m < 0 ? 0 : b[1] - m, y1 = b[3] + m >= RH ? RH - 1 : b[3] + m;
+    long s = 0, s2 = 0, n = 0, si = 0, ni = 0;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++) {
+            int g = dg_g[y * RW + x];
+            if (dg_lab[y * RW + x] > 0) {
+                if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) { si += g; ni++; }
+                continue;
+            }
+            s += g; s2 += g * g; n++;
+        }
+    if (n < 20 || !ni) return false;
+    float mean = (float)s / n, sd = sqrtf(fmaxf(0, (float)s2 / n - mean * mean)), ink = (float)si / ni;
+    return mean >= 100 && sd <= 24 && mean - ink >= 45;
+}
+
 static void dg_step(void)
 {
     dg_grey();
@@ -190,12 +214,24 @@ static void dg_step(void)
         }
         dg_merge[i] = d;
     }
-    /* keep the digits of the tallest line: drop small specks next to big digits */
-    int tallest = 0;
-    for (int d = 0; d < nd; d++) if (bb[d][3] - bb[d][1] > tallest) tallest = bb[d][3] - bb[d][1];
-    int order[DG_PARTS], no = 0;
+    /* only digits on paper; then the ones of about the same height (one number), the tallest group */
+    int cand[DG_PARTS], nc = 0;
     for (int d = 0; d < nd; d++)
-        if (bb[d][3] - bb[d][1] + 1 >= 10 && bb[d][3] - bb[d][1] >= tallest * 0.45f) order[no++] = d;
+        if (bb[d][3] - bb[d][1] + 1 >= 10 && dg_paper(bb[d])) cand[nc++] = d;
+    int order[DG_PARTS], no = 0, best_h = 0;
+    for (int a = 0; a < nc; a++) {                        /* the height most digits share */
+        int ha = bb[cand[a]][3] - bb[cand[a]][1] + 1, cnt = 0;
+        for (int b2 = 0; b2 < nc; b2++) {
+            int hb = bb[cand[b2]][3] - bb[cand[b2]][1] + 1;
+            cnt += hb >= ha * 0.65f && hb <= ha * 1.5f;
+        }
+        if (cnt > no || (cnt == no && ha > best_h)) { no = cnt; best_h = ha; }
+    }
+    no = 0;
+    for (int a = 0; a < nc; a++) {
+        int h = bb[cand[a]][3] - bb[cand[a]][1] + 1;
+        if (h >= best_h * 0.65f && h <= best_h * 1.5f) order[no++] = cand[a];
+    }
     for (int a = 0; a < no; a++)                          /* left to right */
         for (int b = a + 1; b < no; b++)
             if (bb[order[b]][0] < bb[order[a]][0]) { int t = order[a]; order[a] = order[b]; order[b] = t; }
@@ -227,13 +263,15 @@ static void dg_step(void)
         dg_bx[i][2] = DG_X0 + bb[d][2] * 2 + 1; dg_bx[i][3] = DG_Y0 + bb[d][3] * 2 + 1;
         dg_val[i] = dg_mirror ? vm[k] : vn[k];
         dg_pct[i] = dg_mirror ? pm[k] : pn[k];
-        num[i] = dg_pct[i] >= 50 ? (char)('0' + dg_val[i]) : '-';
+        num[i] = dg_pct[i] >= DG_SURE ? (char)('0' + dg_val[i]) : '-';
     }
     if (dg_mirror)                                        /* thumbnails were made in reading order above */
         for (int i = 0; i < no; i++) { int d = order[no - 1 - i]; dg_mnist(d, bb[d], true, dg_img[i]); }
     num[no] = 0;
     dg_n = no;
-    if (no && !strcmp(num, dg_last) && !strchr(num, '-')) {   /* the same twice in a row: show it */
+    static int same;
+    same = no && !strcmp(num, dg_last) ? same + 1 : 0;
+    if (same >= 2 && !strchr(num, '-')) {                 /* the same 3 frames in a row: show it */
         memcpy(dg_num, num, sizeof num);
         dg_num_t = papp_time_us();
     }
@@ -261,9 +299,9 @@ static void digits_draw(char *lab, int labn, uint16_t *lab_col)
     frame_rect(DG_X0 - 3, DG_Y0 - 3, DG_X1 - DG_X0 + 6, DG_Y1 - DG_Y0 + 6, 3, PAPP_RGB565(255, 255, 255));
     int n = dg_n;
     for (int i = 0; i < n; i++) {
-        uint16_t c = dg_pct[i] >= 50 ? PAPP_RGB565(90, 255, 120) : PAPP_RGB565(255, 200, 60);
+        uint16_t c = dg_pct[i] >= DG_SURE ? PAPP_RGB565(90, 255, 120) : PAPP_RGB565(255, 200, 60);
         frame_rect(dg_bx[i][0] - 4, dg_bx[i][1] - 4, dg_bx[i][2] - dg_bx[i][0] + 9, dg_bx[i][3] - dg_bx[i][1] + 9, 3, c);
-        char d[2] = { dg_pct[i] >= 50 ? (char)('0' + dg_val[i]) : '-', 0 };
+        char d[2] = { dg_pct[i] >= DG_SURE ? (char)('0' + dg_val[i]) : '-', 0 };
         int ty = dg_bx[i][1] - 40 < 46 ? dg_bx[i][3] + 8 : dg_bx[i][1] - 40;
         rect(dg_bx[i][0] - 4, ty, 30, 34, 0x0000, 20);
         text(dg_bx[i][0], ty + 3, d, c, 4);
