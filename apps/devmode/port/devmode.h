@@ -29,6 +29,8 @@ void dm_ai_stop(void);
 int  dm_ai_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uint16_t),
                 void (*text)(int, int, const char *, uint16_t, int));
 void dm_cam_on(void);                                   /* live camera without a model (p4.camera / p4.zone) */
+void dm_ai_load_name(const char *name);                 /* = p4.ai.load(name), raises the same errors */
+int  dm_ai_people(float (*box)[5], int max, uint32_t *seq);   /* x y w h score of a task=pico model, -1 none */
 
 /* p4.camera + p4.zone (port/modzone.c): photos and a guarded zone, in the screen thread */
 void dm_zone_frame(const uint16_t *px, int stride);    /* every new camera frame */

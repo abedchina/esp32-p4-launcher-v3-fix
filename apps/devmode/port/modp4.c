@@ -55,6 +55,7 @@ static uint16_t *s_frame;                       /* CW x CH copy the AI works on 
 static volatile int s_state;                    /* 0 wants a frame, 1 ready, 2 busy */
 static det_t s_res[2][MAXD];
 static volatile int s_res_n[2], s_res_i;
+static volatile uint32_t s_res_seq;             /* +1 per finished result */
 static volatile int64_t s_ms;
 static int64_t s_since[MAXL];                   /* label present since (us), 0 = not now */
 
@@ -76,7 +77,7 @@ static uint32_t s_seq;
 bool dm_ai_active(void) { return s_loaded; }
 
 /* the live camera without a model (p4.camera / p4.zone): the screen thread shows it */
-#define TASK_CAMERA 9
+#define TASK_CAMERA 10                          /* (9 = a model type Python does not know) */
 void dm_cam_on(void)
 {
     if (__atomic_load_n(&s_loaded, __ATOMIC_SEQ_CST)) return;   /* a model's camera is on already */
@@ -166,6 +167,61 @@ static int decode_raw(det_t *cand, int maxc)
             }
     }
     return n;
+}
+
+/* Espressif's pedestrian_detect (task=pico, made for the P4, ~46 ms): score0..2 [1,G,G,1]
+ * (a probability, squared), bbox0..2 [1,G,G,32] (4 sides x 8 bins, DFL), strides 8/16/32,
+ * the picture stretched to the input (no letterbox) - esp-dl's PicoPostprocessor */
+#define TASK_PICO 4
+static int decode_pico(det_t *out)
+{
+    det_t cand[64];
+    int nc = 0;
+    float thr2 = M.conf * M.conf, fx = (float)CW / in_w, fy = (float)CH / in_h;
+    for (int o = 0; o < s_nout; o++) {
+        papp_ai_shape_t *ss = &s_oshape[o];
+        if (ss->ndim != 4 || ss->dims[3] != 1) continue;
+        int G = ss->dims[1], Gw = ss->dims[2], bo = -1;
+        for (int b = 0; b < s_nout; b++)
+            if (s_oshape[b].ndim == 4 && s_oshape[b].dims[3] == 32 && s_oshape[b].dims[1] == G && s_oshape[b].dims[2] == Gw) bo = b;
+        if (bo < 0) continue;
+        ai->read(o, s_obuf[o], s_osz[o]);
+        bool rd = false;
+        float sy = (float)in_h / G, sx = (float)in_w / Gw;
+        for (int i = 0; i < G * Gw; i++) {
+            float sc = s_obuf[o][i];
+            if (sc <= thr2) continue;
+            if (!rd) { ai->read(bo, s_obuf[bo], s_osz[bo]); rd = true; }
+            const float *b = &s_obuf[bo][i * 32];
+            float dist[4];
+            for (int side = 0; side < 4; side++) {
+                const float *v = b + side * 8;
+                float mx = v[0], sum = 0, ev = 0;
+                for (int k = 1; k < 8; k++) if (v[k] > mx) mx = v[k];
+                for (int k = 0; k < 8; k++) { float e = expf(v[k] - mx); sum += e; ev += e * k; }
+                dist[side] = ev / sum;
+            }
+            float cx = (i % Gw) * sx + sx / 2, cy = (i / Gw) * sy + sy / 2;
+            float x1 = cx - dist[0] * sx, y1 = cy - dist[1] * sy, x2 = cx + dist[2] * sx, y2 = cy + dist[3] * sy;
+            det_t d = { (x1 + x2) / 2 * fx, (y1 + y2) / 2 * fy, (x2 - x1) * fx, (y2 - y1) * fy, sqrtf(sc), 0 };
+            if (nc < 64) cand[nc++] = d;
+            else {
+                int lo = 0;
+                for (int k = 1; k < 64; k++) if (cand[k].score < cand[lo].score) lo = k;
+                if (d.score > cand[lo].score) cand[lo] = d;
+            }
+        }
+    }
+    for (int a = 0; a < nc; a++)
+        for (int b = a + 1; b < nc; b++)
+            if (cand[b].score > cand[a].score) { det_t t = cand[a]; cand[a] = cand[b]; cand[b] = t; }
+    int k = 0;
+    for (int a = 0; a < nc && k < MAXD; a++) {
+        bool keep = true;
+        for (int b = 0; b < k; b++) if (iou(&out[b], &cand[a]) > 0.45f) { keep = false; break; }
+        if (keep) out[k++] = cand[a];
+    }
+    return k;
 }
 
 static int decode(det_t *out)
@@ -421,6 +477,9 @@ static int ai_thread(void *arg)
             int64_t t0 = papp_time_us();
             s_res_n[nxt] = hands_step(s_res[nxt]);
             us = papp_time_us() - t0;
+        } else if (M.task == TASK_PICO) {
+            us = ai->run(s_frame, CW, CH, CW, M.scale, M.offset, 0);   /* stretched, not letterboxed */
+            s_res_n[nxt] = us >= 0 ? decode_pico(s_res[nxt]) : 0;
         } else {
             us = ai->run(s_frame, CW, CH, CW, M.scale, M.offset, M.task == 0);
             s_res_n[nxt] = us >= 0 ? decode(s_res[nxt]) : 0;
@@ -447,6 +506,7 @@ static int ai_thread(void *arg)
             }
         }
         s_res_i = nxt;
+        s_res_seq++;
         s_ms = us / 1000;
         s_state = 0;
     }
@@ -474,7 +534,8 @@ static void read_desc(const char *txt)
         char *v = strchr(line, '=');
         if (!v) continue;
         *v++ = 0;
-        if (!strcmp(line, "task")) M.task = !strcmp(v, "cls") ? 1 : !strcmp(v, "yolo") ? 0 : !strcmp(v, "hands") ? TASK_HANDS : 9;
+        if (!strcmp(line, "task")) M.task = !strcmp(v, "cls") ? 1 : !strcmp(v, "yolo") ? 0 : !strcmp(v, "hands") ? TASK_HANDS
+                                          : !strcmp(v, "pico") ? TASK_PICO : 9;
         else if (!strcmp(line, "conf")) M.conf = strtof(v, NULL);
         else if (!strcmp(line, "scale")) M.scale = strtof(v, NULL);
         else if (!strcmp(line, "offset")) M.offset = strtof(v, NULL);
@@ -666,7 +727,7 @@ static mp_obj_t ai_load(size_t n_args, const mp_obj_t *args)
     snprintf(path, sizeof path, "/sd/models/%s.espdl", base);
     snprintf(txt, sizeof txt, "/sd/models/%s.txt", base);
     read_desc(txt);
-    if (M.task > TASK_HANDS) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("face models are not supported in Python yet"));
+    if (M.task > TASK_HANDS && M.task != TASK_PICO) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("face models are not supported in Python yet"));
     if (n_args > 1) M.conf = mp_obj_get_float(args[1]);
     snprintf(M.name, sizeof M.name, "%s", base);
     if (M.task == TASK_HANDS && ai->hdr.version < 2) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.32 or newer)"));
@@ -688,6 +749,26 @@ static mp_obj_t ai_load(size_t n_args, const mp_obj_t *args)
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(ai_load_obj, 1, 2, ai_load);
+
+/* for port/modzone.c: load a model by name (raises like p4.ai.load), and the latest people */
+void dm_ai_load_name(const char *name)
+{
+    mp_obj_t o = mp_obj_new_str(name, strlen(name));
+    ai_load(1, &o);
+}
+
+int dm_ai_people(float (*box)[5], int max, uint32_t *seq)
+{
+    if (!__atomic_load_n(&s_loaded, __ATOMIC_SEQ_CST) || M.task != TASK_PICO) return -1;
+    int i0 = s_res_i, n = s_res_n[i0], k = 0;
+    for (int i = 0; i < n && k < max; i++) {
+        const det_t *d = &s_res[i0][i];
+        box[k][0] = d->x - d->w / 2; box[k][1] = d->y - d->h / 2; box[k][2] = d->w; box[k][3] = d->h; box[k][4] = d->score;
+        k++;
+    }
+    if (seq) *seq = s_res_seq;
+    return k;
+}
 
 static mp_obj_t ai_stop_py(void) { dm_ai_stop(); return mp_const_none; }
 static MP_DEFINE_CONST_FUN_OBJ_0(ai_stop_obj, ai_stop_py);
@@ -950,7 +1031,7 @@ static int ai_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, ui
         rect(0, 0, (int)strlen(fb) * 24 + 16, 40, 0x0000);
         text(8, 6, fb, hr->n ? PAPP_RGB565(90, 255, 160) : PAPP_RGB565(200, 200, 200), 4);
     }
-    for (int i = 0; i < n && M.task == 0; i++) {
+    for (int i = 0; i < n && (M.task == 0 || M.task == TASK_PICO); i++) {
         det_t *d = &s_res[i0][i];
         uint16_t c = COLS[d->cls % 8];
         int x = (int)(d->x - d->w / 2), y = (int)(d->y - d->h / 2), w = (int)d->w, h = (int)d->h;
