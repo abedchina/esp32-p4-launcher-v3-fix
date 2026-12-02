@@ -809,9 +809,11 @@ int main(int argc, char **argv)
                 uint16_t *row = &px[y * stride];
                 for (int a = 0, b = W - 1; a < b; a++, b--) { uint16_t t = row[a]; row[a] = row[b]; row[b] = t; }
             }
+        int64_t frame_t = papp_time_us();
+        if (cur->task == TASK_AIRWRITE) airwrite_frame(px, stride, frame_t);   /* fingertip tracker, every frame */
         if (ai_state == 0) {                     /* hand the AI thread a copy of this frame */
             for (int y = 0; y < H; y++) memcpy(&ai_frame[y * W], &px[y * stride], W * 2);
-            pose_frame_t = papp_time_us();
+            pose_frame_t = frame_t;
             ai_state = 1;
         }
         /* results */

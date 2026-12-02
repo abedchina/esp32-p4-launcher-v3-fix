@@ -46,6 +46,7 @@ static float wrap_pi(float a)
 static int  airwrite_load(void);
 static void airwrite_step(const pose_res_t *pr);
 static void airwrite_draw(char *lab, int labn, uint16_t *lab_col);
+static void airwrite_roi(roi_t *r);
 
 static void ai_unload_all(void)
 {
@@ -279,6 +280,7 @@ static int pose_thread(void *arg)
         pose_res_t *pr = &pres[nxt];
         roi_t keep[MAXP];
         for (int i = 0; i < n_roi; i++) {
+            if (cur->task == TASK_AIRWRITE) airwrite_roi(&roi[i]);   /* follow the hand with the fingertip tracker */
             if (!pose_landmarks(&roi[i], pr->pt[k])) continue;
             if (IS_HAND) pr->up[k] = fingers_up(pr->pt[k]);
             else pr->ear = eye_ear(pr->pt[k]);
