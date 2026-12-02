@@ -16,7 +16,8 @@
  *   p4.zone.stop()
  *
  * Inside the zone the live picture is compared with the photo (grey, 160 x 120 cells of 4 x 4
- * pixels, the zone's overall light level evened out first), so ANY thing that comes in counts:
+ * pixels; the camera's own brightness change is fitted out first: cur = a * photo + b), and only
+ * lumps of changed cells count, so ANY thing that comes in counts:
  * a hand, a ball, a cat. The camera must not move after the photo. Slow light changes are
  * followed while the zone is quiet. Everything that touches the camera runs in the screen
  * thread: port/modp4.c calls dm_zone_frame() for every new frame and dm_zone_draw() on top.
@@ -34,7 +35,7 @@
 #define GW 160                                  /* compare grid: 4 x 4 pixels per cell */
 #define GH 120
 #define ZDIR "/sd/zones"
-#define IN_FRAMES  2                            /* frames with a change before "inside" */
+#define IN_FRAMES  3                            /* frames with a change before "inside" */
 #define OUT_FRAMES 8                            /* quiet frames before "left" */
 
 static uint16_t *s_ref;                         /* the photo, grey * 16 (slowly follows the light) */
@@ -125,25 +126,48 @@ void dm_zone_frame(const uint16_t *px, int stride)
         int x0 = s_zx / 4, y0 = s_zy / 4, x1 = (s_zx + s_zw) / 4, y1 = (s_zy + s_zh) / 4;
         if (x1 > GW) x1 = GW;
         if (y1 > GH) y1 = GH;
-        static uint8_t cur[GW * GH];
-        long sc = 0, sr = 0, n = 0;
+        static uint8_t cur[GW * GH], raw[GW * GH];
+        float sc = 0, sr = 0, srr = 0, src = 0;
+        long n = 0;
         for (int y = y0; y < y1; y++)
             for (int x = x0; x < x1; x++) {
                 int c = cell_grey(px, stride, x, y);
+                float r = s_ref[y * GW + x] / 16.0f;
                 cur[y * GW + x] = (uint8_t)c;
-                sc += c; sr += s_ref[y * GW + x] >> 4; n++;
+                sc += c; sr += r; srr += r * r; src += r * c; n++;
             }
         if (n > 0) {
-            int off = (int)((sc - sr) / n);             /* the whole zone brighter / darker = light, not a thing */
+            /* the camera sets its brightness by the WHOLE picture (someone moving anywhere in it):
+             * the zone then looks like  cur = a * photo + b.  Fit a and b and compare after that,
+             * so only what is really different counts. */
+            float mr = sr / n, mc = sc / n, vr = srr / n - mr * mr, a, b;
+            if (vr > 30) { a = (src / n - mr * mc) / vr; b = mc - a * mr; }
+            else { a = mr > 1 ? mc / mr : 1; b = 0; }    /* a plain zone: brightness only */
+            if (a < 0.4f) a = 0.4f;
+            if (a > 2.5f) a = 2.5f;
+            if (vr <= 30 || a == 0.4f || a == 2.5f) b = mc - a * mr;
             int thr = 12 + (100 - s_sens) * 45 / 100, changed = 0;
             for (int y = y0; y < y1; y++)
                 for (int x = x0; x < x1; x++) {
-                    int d = cur[y * GW + x] - (s_ref[y * GW + x] >> 4) - off;
-                    bool ch = d > thr || d < -thr;
+                    float d = cur[y * GW + x] - (a * s_ref[y * GW + x] / 16.0f + b);
+                    raw[y * GW + x] = d > thr || d < -thr;
+                }
+            /* a thing that comes in is a lump of changed cells: a cell counts with 3+ changed
+             * neighbours; scattered cells (noise, flicker) do not */
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++) {
+                    int k = 0;
+                    if (raw[y * GW + x])
+                        for (int dy = -1; dy <= 1; dy++)
+                            for (int dx = -1; dx <= 1; dx++) {
+                                int xx = x + dx, yy = y + dy;
+                                if ((dx || dy) && xx >= x0 && xx < x1 && yy >= y0 && yy < y1) k += raw[yy * GW + xx];
+                            }
+                    bool ch = raw[y * GW + x] && k >= 3;
                     s_mask[y * GW + x] = ch;
                     changed += ch;
                 }
-            int need = (int)(n / 200) + 2;              /* 0.5 % of the zone: a small thing counts */
+            int need = (int)(n / 200) + 3;              /* 0.5 % of the zone: a small thing counts */
             s_amount10 = (int)(changed * 1000 / n);
             bool hit = changed >= need;
             if (hit) { s_quiet = 0; if (++s_hit >= IN_FRAMES && !s_in) { s_in = true; s_ev_in++; } }
