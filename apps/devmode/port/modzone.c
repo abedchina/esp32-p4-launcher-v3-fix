@@ -146,7 +146,8 @@ static void do_save(const uint16_t *px, int stride)
  * the room lower the match a little but do not shift it. */
 static bool place_ok(const uint16_t *px, int stride)
 {
-    static float cur[AW * AH], ref[AW * AH];
+    /* whole numbers only: the P4 has no hardware for double, and this runs in the screen thread */
+    static uint8_t cur[AW * AH], ref[AW * AH];
     for (int y = 0; y < AH; y++)
         for (int x = 0; x < AW; x++) {
             int c = 0, r = 0;
@@ -155,22 +156,25 @@ static bool place_ok(const uint16_t *px, int stride)
                 c += cell_grey(px, stride, gx, gy);
                 r += s_ref[gy * GW + gx] >> 4;
             }
-            cur[y * AW + x] = c / 4.0f;
-            ref[y * AW + x] = r / 4.0f;
+            cur[y * AW + x] = (uint8_t)(c >> 2);
+            ref[y * AW + x] = (uint8_t)(r >> 2);
         }
+    /* the photo's sums do not depend on the shift */
+    int32_t sa = 0, saa = 0, n = 0;
+    for (int y = ASH; y < AH - ASH; y++)
+        for (int x = ASH; x < AW - ASH; x++) { int a = ref[y * AW + x]; sa += a; saa += a * a; n++; }
+    float va = (float)n * saa - (float)sa * sa;
     float best = -2;
     int bx = 99, by = 99;
     for (int dy = -ASH; dy <= ASH; dy++)
         for (int dx = -ASH; dx <= ASH; dx++) {
-            double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
-            int n = 0;
-            for (int y = ASH; y < AH - ASH; y++)
-                for (int x = ASH; x < AW - ASH; x++) {
-                    float a = ref[y * AW + x], b = cur[(y + dy) * AW + x + dx];
-                    sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++;
-                }
-            double va = n * saa - sa * sa, vb = n * sbb - sb * sb;
-            float ncc = va > 1 && vb > 1 ? (float)((n * sab - sa * sb) / sqrt(va * vb)) : 0;
+            int32_t sb = 0, sbb = 0, sab = 0;
+            for (int y = ASH; y < AH - ASH; y++) {
+                const uint8_t *ra = &ref[y * AW + ASH], *rb = &cur[(y + dy) * AW + ASH + dx];
+                for (int x = 0; x < AW - 2 * ASH; x++) { int b = rb[x]; sb += b; sbb += b * b; sab += ra[x] * b; }
+            }
+            float vb = (float)n * sbb - (float)sb * sb;
+            float ncc = va > 1 && vb > 1 ? ((float)n * sab - (float)sa * sb) / sqrtf(va * vb) : 0;
             if (ncc > best) { best = ncc; bx = dx; by = dy; }
         }
     s_place_ncc = best;
