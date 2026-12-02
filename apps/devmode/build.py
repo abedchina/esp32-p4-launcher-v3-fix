@@ -20,7 +20,11 @@ MP = os.environ.get("MICROPY_TOP") or os.path.normpath(os.path.join(ROOT, "..", 
 if not os.path.isfile(os.path.join(MP, "py", "mpconfig.h")):
     sys.exit(f"MicroPython source not found at {MP} (git clone -b v1.24.1 https://github.com/micropython/micropython)")
 
-OUT = os.path.join(ROOT, "build", "apps", "devmode")
+# DM_VARIANT=sound -> "Sound Python" (apps/sound_python: its own id, name, icon, version; listens from the start)
+VARIANT = os.environ.get("DM_VARIANT", "")
+NAME = "sound_python" if VARIANT == "sound" else "devmode"
+META_DIR = os.path.join(ROOT, "apps", "sound_python") if VARIANT == "sound" else HERE
+OUT = os.path.join(ROOT, "build", "apps", NAME)
 GEN = os.path.join(OUT, "gen")
 GENHDR = os.path.join(GEN, "genhdr")
 os.makedirs(GENHDR, exist_ok=True)
@@ -34,11 +38,11 @@ SOURCES += [os.path.join(MP, "shared", "runtime", f) for f in (
     "pyexec.c", "interrupt_char.c", "stdout_helpers.c", "sys_stdio_mphal.c", "gchelper_generic.c")]
 SOURCES += [os.path.join(MP, "shared", "readline", "readline.c"),
             os.path.join(MP, "shared", "timeutils", "timeutils.c")]
-SOURCES += [os.path.join(HERE, "port", f) for f in ("mphal.c", "modos.c", "modmachine.c", "modp4.c")]
+SOURCES += [os.path.join(HERE, "port", f) for f in ("mphal.c", "modos.c", "modmachine.c", "modp4.c", "modsound.c")]
 SOURCES += [os.path.join(HERE, "main.c")]
 
 INCLUDES = [os.path.join(HERE, "port"), HERE, MP, GEN]
-DEFS = ["-DNDEBUG", "-DFFCONF_H=\"lib/oofatfs/ffconf.h\""]
+DEFS = ["-DNDEBUG", "-DFFCONF_H=\"lib/oofatfs/ffconf.h\""] + (["-DDM_SOUND_APP"] if VARIANT == "sound" else [])
 
 gcc = papp_build.find_tool("riscv32-esp-elf-gcc")
 CFLAGS = papp_build.CFLAGS + ["-I" + i for i in INCLUDES] + DEFS + ["-std=gnu99"]
@@ -88,7 +92,7 @@ def gen_headers():
 
 gen_headers()
 # the core is compiled as MicroPython wants it (warnings of the upstream code are not ours)
-papp_build.build("devmode", SOURCES, includes=INCLUDES, libc=True,
+papp_build.build(NAME, SOURCES, includes=INCLUDES, libc=True,
                  extra_cflags=DEFS + ["-std=gnu99", "-Wno-unused-function", "-Wno-unused-variable",
                                       "-Wno-maybe-uninitialized", "-fno-strict-aliasing"],
-                 version_dir=HERE, icon_dir=HERE)
+                 version_dir=META_DIR, icon_dir=META_DIR)

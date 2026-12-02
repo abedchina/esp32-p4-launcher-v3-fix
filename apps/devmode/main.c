@@ -20,12 +20,21 @@
 #include "py/mphal.h"
 #include "genhdr/mpversion.h"
 #include "shared/runtime/pyexec.h"
+#include "shared/runtime/interrupt_char.h"
 #include "shared/runtime/gchelper.h"
 #include "shared/readline/readline.h"
 #include "papp/papp.h"
 #include "port/devmode.h"
 
+#ifdef DM_SOUND_APP
+/* Sound Python: the same MicroPython, listening from the start (p4.sound), the sound screen.
+ * Thonny still opens Developer Mode (the launcher starts it on a USB reset) - p4.sound is there too. */
+PAPP_MANIFEST(.id = "abed.soundpython", .name = "Sound Python", .version = PAPP_APP_VERSION, .main_stack = 65536);
+#define DM_TITLE "SOUND PYTHON"
+#else
 PAPP_MANIFEST(.id = "abed.devmode", .name = "Developer Mode", .version = PAPP_APP_VERSION, .main_stack = 65536);
+#define DM_TITLE "DEVELOPER MODE"
+#endif
 
 #define HEAP_SIZE   (4 * 1024 * 1024)
 #define STACK_SIZE  65536
@@ -143,6 +152,7 @@ static void text(int x, int y, const char *s, uint16_t c, int sc)
 #define C_CON  PAPP_RGB565(150, 255, 170)
 
 typedef struct { int x, y, w, h; const char *t; uint16_t c; } btn_t;
+static const btn_t B_SND  = { 384, 6, 100, 44, "SOUND", PAPP_RGB565(15, 130, 120) };
 static const btn_t B_STOP = { 492, 6, 120, 44, "STOP", PAPP_RGB565(200, 30, 40) };
 static const btn_t B_RUN  = { 620, 6, 120, 44, "MAIN.PY", PAPP_RGB565(40, 110, 200) };
 
@@ -165,12 +175,25 @@ static volatile bool run_main_next;
 /* camera view (a model is loaded from Python): picture left, buttons + console right */
 static const btn_t B_STOP2 = { 648, 60, 146, 44, "STOP", PAPP_RGB565(200, 30, 40) };
 static const btn_t B_RUN2  = { 648, 112, 146, 44, "MAIN.PY", PAPP_RGB565(40, 110, 200) };
+static const btn_t B_SND2  = { 648, 164, 146, 44, "SOUND", PAPP_RGB565(15, 130, 120) };
+
+/* SOUND: no code needed - stops what runs and types "import p4; p4.sound.listen()": the board
+   listens and prints every decision (English / Hebrew) in Thonny's shell until STOP */
+static void sound_button(void)
+{
+    if (mp_interrupt_char == 3) { mp_sched_keyboard_interrupt(); papp_delay_ms(150); }   /* code runs */
+    if (pyexec_mode_kind == PYEXEC_MODE_RAW_REPL) dm_feed("\x02");                            /* Thonny left raw mode on */
+    dm_feed("\rimport p4; p4.sound.listen()\r");
+    dm_activity(DM_ACT_RUN);
+}
 
 static void draw_x(void)
 {
     rect(W - 52, 6, 44, 44, PAPP_RGB565(20, 30, 50));
     for (int k = 0; k < 24; k++) { rect(W - 42 + k, 16 + k, 3, 3, 0xFFFF); rect(W - 42 + k, 39 - k, 3, 3, 0xFFFF); }
 }
+
+static void draw_side_panel(papp_surface_t *s);
 
 static void draw_camera_view(papp_surface_t *s)
 {
@@ -182,22 +205,38 @@ static void draw_camera_view(papp_surface_t *s)
         text(40, 200, "CONNECT A USB CAMERA", PAPP_RGB565(255, 190, 90), 3);
         text(40, 240, "TO THE HIGH-SPEED USB-C PORT", PAPP_RGB565(170, 190, 220), 2);
     }
+    dm_sound_overlay(px, stride);                                   /* p4.sound too: one line on the picture */
+    draw_side_panel(s);
+    if (r < 0) papp_delay_ms(100);
+}
+
+/* p4.sound without a camera model: the sound picture + the decision (Hebrew and English) */
+static void draw_sound_view(papp_surface_t *s)
+{
+    px = papp_disp_lock(s, &stride);
+    dm_sound_draw(px, stride);
+    draw_side_panel(s);
+    papp_delay_ms(40);
+}
+
+static void draw_side_panel(papp_surface_t *s)
+{
     rect(640, 0, W - 640, H, C_BAR);
     text(648, 22, "PYTHON", 0xFFFF, 2);
     draw_x();
     button(&B_STOP2);
     button(&B_RUN2);
+    button(&B_SND2);
     if (con_lock) papp_mutex_lock(con_lock);
-    for (int k = 0; k < 24; k++) {                                  /* the console's last lines, small */
-        int row = ROWS - 24 + k;
+    for (int k = 0; k < 20; k++) {                                  /* the console's last lines, small */
+        int row = ROWS - 20 + k;
         if (row < 0) continue;
         char line[27];
         snprintf(line, sizeof line, "%.26s", con[row]);
-        text(646, 168 + k * 13, line, C_CON, 1);
+        text(646, 218 + k * 13, line, C_CON, 1);
     }
     if (con_lock) papp_mutex_unlock(con_lock);
     papp_disp_present(s);
-    if (r < 0) papp_delay_ms(100);
 }
 
 static int ui_thread(void *arg)
@@ -208,7 +247,8 @@ static int ui_thread(void *arg)
     while (ui_run) {
         papp_touch_point_t tp;
         int n = papp_disp_touch(s, &tp, 1);
-        bool camv = dm_ai_active();
+        bool cam_on = dm_ai_active(), snd_on = !cam_on && dm_sound_active();
+        bool camv = cam_on || snd_on;                               /* picture left, buttons + console right */
         if (n > 0 && !was) {
             if (tp.x > W - 56 && tp.y < 56) {                       /* X: leave Developer Mode */
                 dm_quit = true;
@@ -216,6 +256,8 @@ static int ui_thread(void *arg)
             } else if (hit(camv ? &B_STOP2 : &B_STOP, tp.x, tp.y)) {  /* Ctrl+C */
                 mp_sched_keyboard_interrupt();
                 dm_activity(DM_ACT_STOP);
+            } else if (hit(camv ? &B_SND2 : &B_SND, tp.x, tp.y)) {    /* listen + print, no code */
+                sound_button();
             } else if (hit(camv ? &B_RUN2 : &B_RUN, tp.x, tp.y)) {    /* stop + soft reset + run main.py */
                 run_main_next = true;                               /* also in a Thonny session */
                 mp_sched_keyboard_interrupt();
@@ -225,7 +267,8 @@ static int ui_thread(void *arg)
             }
         }
         was = n > 0;
-        if (camv) { draw_camera_view(s); t_draw = 0; continue; }
+        if (cam_on) { draw_camera_view(s); t_draw = 0; continue; }
+        if (snd_on) { draw_sound_view(s); t_draw = 0; continue; }
         int64_t now = papp_time_us();
         if (!con_dirty && now - t_draw < 250000) { papp_delay_ms(20); continue; }
         con_dirty = 0;
@@ -233,13 +276,14 @@ static int ui_thread(void *arg)
         px = papp_disp_lock(s, &stride);
         rect(0, 0, W, H, C_BG);
         rect(0, 0, W, 56, C_BAR);
-        text(12, 8, "DEVELOPER MODE", 0xFFFF, 3);
+        text(12, 8, DM_TITLE, 0xFFFF, 3);
         bool usb = dm_usb_connected();
         const char *st = now - t_stop < 1500000 ? "STOPPED (CTRL+C)" :
                          now - t_rx < 3000000 ? "THONNY IS TALKING TO THE BOARD" :
                          usb ? "USB CABLE CONNECTED - OPEN THONNY" : "CONNECT THE USB-C CABLE TO THE PC";
         text(12, 38, st, usb ? PAPP_RGB565(120, 230, 150) : PAPP_RGB565(255, 190, 90), 1);
-        text(272, 16, "MICROPYTHON " MICROPY_VERSION_STRING, PAPP_RGB565(170, 190, 220), 2);
+        text(272, 22, "MICROPYTHON " MICROPY_VERSION_STRING, PAPP_RGB565(170, 190, 220), 1);
+        button(&B_SND);
         button(&B_STOP);
         button(&B_RUN);
         rect(W - 52, 6, 44, 44, PAPP_RGB565(20, 30, 50));             /* X */
@@ -311,6 +355,9 @@ int main(int argc, char **argv)
         run_main_next = false;
         if (thonny_session && !run_main && pyexec_mode_kind == PYEXEC_MODE_FRIENDLY_REPL)
             mp_hal_stdout_tx_str("Thonny session: main.py does not start by itself (MAIN.PY button / Run)\r\n");
+#ifdef DM_SOUND_APP
+        dm_sound_autostart();                                       /* listening before any code runs */
+#endif
         if (run_main) {                                             /* like a board: boot.py, then main.py */
             pyexec_file_if_exists("boot.py");
             if (!dm_quit) pyexec_file_if_exists("main.py");
@@ -324,6 +371,7 @@ int main(int argc, char **argv)
             }
         }
         dm_ai_stop();                                               /* model + camera off */
+        dm_sound_stop();                                            /* microphone + sound model off */
         dm_machine_reset();                                         /* pins / buses off */
         gc_sweep_all();
         mp_deinit();

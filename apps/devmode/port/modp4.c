@@ -13,6 +13,7 @@
  *   p4.ai.inside("pen")             # a pen in the zone now
  *   p4.ai.entered("pen")            # True ONCE each time a pen comes into the zone
  *   p4.ai.left("pen")               # True ONCE each time it goes out (missing 2 results)
+ *   p4.sound ...                    # the microphone + a sound model: see port/modsound.c
  *
  * The camera runs in the screen thread (live picture with boxes on the board's screen),
  * the model on core 1 in its own thread; Python only reads the latest result, so a
@@ -73,6 +74,15 @@ static papp_ai_shape_t s_oshape[MAXO];
 static uint32_t s_seq;
 
 bool dm_ai_active(void) { return s_loaded; }
+
+/* p4.ai (slots 0/1) and p4.sound (slot 2) share the launcher's AI service */
+static papp_mutex_t *s_ai_mutex;
+void dm_ai_lock(void)
+{
+    if (!s_ai_mutex) s_ai_mutex = papp_mutex_create(true);   /* first call is from the Python thread */
+    if (s_ai_mutex) papp_mutex_lock(s_ai_mutex);
+}
+void dm_ai_unlock(void) { if (s_ai_mutex) papp_mutex_unlock(s_ai_mutex); }
 
 /* ══ hands (task=hands): MediaPipe palm detector (slot 0, <name>.espdl) + hand landmarks
  * (slot 1, <name>.lm), 21 points per hand, fingers up per hand - the same pipeline as the
@@ -391,6 +401,8 @@ static int ai_thread(void *arg)
         s_state = 2;
         int64_t us;
         int nxt = s_res_i ^ 1;
+        dm_ai_lock();
+        if (ai->hdr.version >= 2) ai->select(0);
         if (M.task == TASK_HANDS) {
             int64_t t0 = papp_time_us();
             s_res_n[nxt] = hands_step(s_res[nxt]);
@@ -399,6 +411,7 @@ static int ai_thread(void *arg)
             us = ai->run(s_frame, CW, CH, CW, M.scale, M.offset, M.task == 0);
             s_res_n[nxt] = us >= 0 ? decode(s_res[nxt]) : 0;
         }
+        dm_ai_unlock();
         int64_t now = papp_time_us();
         int zx = s_zx, zy = s_zy, zw = s_zw, zh = s_zh;
         for (int l = 0; l < M.nlabels && l < MAXL; l++) {
@@ -471,8 +484,10 @@ void dm_ai_stop(void)
     s_run = false;
     if (s_thread) papp_thread_join(s_thread, 5000, NULL);
     s_thread = NULL;
+    dm_ai_lock();
     if (ai && ai->hdr.version >= 2) { ai->select(1); ai->unload(); ai->select(0); }   /* hands: landmarks */
     if (ai) ai->unload();
+    dm_ai_unlock();
     s_nroi = 0; s_det_skip = 0;
     memset(s_hres, 0, sizeof s_hres);
     /* the camera stream stays open for the whole Developer Mode session (the launcher closes it
@@ -580,6 +595,45 @@ static mp_obj_t ai_models(void)
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(ai_models_obj, ai_models);
 
+/* the AI calls of load(), under dm_ai_lock: NULL = ok, else the error */
+static const char *load_slots(const char *base, const char *path)
+{
+    papp_ai_shape_t is;
+    if (M.task == TASK_HANDS) {                               /* landmarks <name>.lm in slot 1 */
+        char lm[128];
+        snprintf(lm, sizeof lm, "/sd/models/%s.lm", base);
+        ai->select(1);
+        if (ai->load(lm) < 0 || ai->input(&is) < 0) { ai->select(0); return "the hand landmark model (.lm) could not be loaded"; }
+        s_lm_S = is.dims[1];
+        s_lm_out = s_lm_flag = -1;
+        for (int o = 0; o < ai->outputs(); o++) {
+            papp_ai_shape_t sh;
+            ai->output(o, &sh);
+            int n = 1;
+            for (int i = 0; i < sh.ndim; i++) n *= sh.dims[i];
+            if (n >= 63) { if (s_lm_out < 0) s_lm_out = o; }
+            else if (s_lm_flag < 0) s_lm_flag = o;
+        }
+        ai->select(0);
+        if (s_lm_out < 0 || s_lm_S > 256) return "unexpected hand landmark model";
+        if (M.nlabels == 0) { snprintf(M.labels[0], 24, "hand"); M.nlabels = 1; }
+        s_nroi = 0; s_det_skip = 0;
+    } else if (ai->hdr.version >= 2) ai->select(0);
+    if (ai->load(path) < 0) return "the model could not be loaded";
+    ai->input(&is);
+    if (is.ndim == 4) { in_h = is.dims[1]; in_w = is.dims[2]; }
+    s_det_S = in_h;
+    s_nout = ai->outputs();
+    if (s_nout > MAXO) s_nout = MAXO;
+    for (int o = 0; o < s_nout; o++) {
+        ai->output(o, &s_oshape[o]);
+        s_osz[o] = 1;
+        for (int i = 0; i < s_oshape[o].ndim; i++) s_osz[o] *= s_oshape[o].dims[i];
+        s_obuf[o] = papp_alloc(sizeof(float) * s_osz[o], PAPP_MEM_ANY, 0);
+    }
+    return NULL;
+}
+
 static mp_obj_t ai_load(size_t n_args, const mp_obj_t *args)
 {
     ai = papp_ai();
@@ -600,43 +654,11 @@ static mp_obj_t ai_load(size_t n_args, const mp_obj_t *args)
     if (M.task > TASK_HANDS) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("face models are not supported in Python yet"));
     if (n_args > 1) M.conf = mp_obj_get_float(args[1]);
     snprintf(M.name, sizeof M.name, "%s", base);
-    papp_ai_shape_t is;
-    if (M.task == TASK_HANDS) {                               /* landmarks <name>.lm in slot 1 */
-        if (ai->hdr.version < 2) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.32 or newer)"));
-        char lm[128];
-        snprintf(lm, sizeof lm, "/sd/models/%s.lm", base);
-        ai->select(1);
-        if (ai->load(lm) < 0 || ai->input(&is) < 0) {
-            ai->select(0);
-            mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("the hand landmark model (.lm) could not be loaded"));
-        }
-        s_lm_S = is.dims[1];
-        s_lm_out = s_lm_flag = -1;
-        for (int o = 0; o < ai->outputs(); o++) {
-            papp_ai_shape_t sh;
-            ai->output(o, &sh);
-            int n = 1;
-            for (int i = 0; i < sh.ndim; i++) n *= sh.dims[i];
-            if (n >= 63) { if (s_lm_out < 0) s_lm_out = o; }
-            else if (s_lm_flag < 0) s_lm_flag = o;
-        }
-        ai->select(0);
-        if (s_lm_out < 0 || s_lm_S > 256) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("unexpected hand landmark model"));
-        if (M.nlabels == 0) { snprintf(M.labels[0], 24, "hand"); M.nlabels = 1; }
-        s_nroi = 0; s_det_skip = 0;
-    } else if (ai->hdr.version >= 2) ai->select(0);
-    if (ai->load(path) < 0) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("the model could not be loaded"));
-    ai->input(&is);
-    if (is.ndim == 4) { in_h = is.dims[1]; in_w = is.dims[2]; }
-    s_det_S = in_h;
-    s_nout = ai->outputs();
-    if (s_nout > MAXO) s_nout = MAXO;
-    for (int o = 0; o < s_nout; o++) {
-        ai->output(o, &s_oshape[o]);
-        s_osz[o] = 1;
-        for (int i = 0; i < s_oshape[o].ndim; i++) s_osz[o] *= s_oshape[o].dims[i];
-        s_obuf[o] = papp_alloc(sizeof(float) * s_osz[o], PAPP_MEM_ANY, 0);
-    }
+    if (M.task == TASK_HANDS && ai->hdr.version < 2) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.32 or newer)"));
+    dm_ai_lock();                                             /* p4.sound may be running (slot 2) */
+    const char *err = load_slots(base, path);
+    dm_ai_unlock();
+    if (err) mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("%s"), err);
     s_out0_n = s_osz[0];
     s_out0 = papp_alloc(sizeof(float) * s_out0_n, PAPP_MEM_ANY, 0);
     s_frame = papp_alloc(CW * CH * 2, PAPP_MEM_LARGE, 64);
@@ -831,9 +853,11 @@ static const mp_rom_map_elem_t ai_globals_table[] = {
 static MP_DEFINE_CONST_DICT(ai_globals, ai_globals_table);
 static const mp_obj_module_t p4_ai_module = { .base = { &mp_type_module }, .globals = (mp_obj_dict_t *)&ai_globals };
 
+extern const mp_obj_module_t dm_p4_sound_module;               /* port/modsound.c */
 static const mp_rom_map_elem_t p4_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_p4) },
     { MP_ROM_QSTR(MP_QSTR_ai), MP_ROM_PTR(&p4_ai_module) },
+    { MP_ROM_QSTR(MP_QSTR_sound), MP_ROM_PTR(&dm_p4_sound_module) },
 };
 static MP_DEFINE_CONST_DICT(p4_globals, p4_globals_table);
 const mp_obj_module_t dm_module_p4 = { .base = { &mp_type_module }, .globals = (mp_obj_dict_t *)&p4_globals };

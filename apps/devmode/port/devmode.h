@@ -28,3 +28,13 @@ bool dm_ai_active(void);
 void dm_ai_stop(void);
 int  dm_ai_draw(uint16_t *px, int stride, void (*rect)(int, int, int, int, uint16_t),
                 void (*text)(int, int, const char *, uint16_t, int));
+/* one AI service, several model slots: select + run + read must not mix between threads */
+void dm_ai_lock(void);
+void dm_ai_unlock(void);
+
+/* p4.sound (port/modsound.c): microphone + sound model (slot 2); the screen thread draws it */
+bool dm_sound_active(void);
+void dm_sound_stop(void);
+void dm_sound_autostart(void);                          /* Sound Python: listen from the start */
+int  dm_sound_draw(uint16_t *px, int stride);           /* the 640 x 480 left part */
+void dm_sound_overlay(uint16_t *px, int stride);        /* one line over the camera picture */
