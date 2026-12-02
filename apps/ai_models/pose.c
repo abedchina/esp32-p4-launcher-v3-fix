@@ -8,6 +8,8 @@
 
 #define TASK_HANDS 2
 #define TASK_FACE  3
+#define TASK_AIRWRITE 4                 /* hands + digit model (airwrite.c) */
+#define IS_HAND (cur->task == TASK_HANDS || cur->task == TASK_AIRWRITE)
 #define MAXP   2                        /* hands at once (face: 1) */
 #define MAXPTS 478
 #define PI_F   3.14159265f
@@ -40,10 +42,18 @@ static float wrap_pi(float a)
     return a;
 }
 
+/* Air Writing (airwrite.c, included after this file) */
+static int  airwrite_load(void);
+static void airwrite_step(const pose_res_t *pr);
+static void airwrite_draw(char *lab, int labn, uint16_t *lab_col);
+
 static void ai_unload_all(void)
 {
     if (!ai) return;
-    if (ai->hdr.version >= 2) { ai->select(1); ai->unload(); ai->select(0); }
+    if (ai->hdr.version >= 2) {
+        for (int slot = 2; slot >= 1; slot--) { ai->select(slot); ai->unload(); }
+        ai->select(0);
+    }
     ai->unload();
 }
 
@@ -77,10 +87,11 @@ static int pose_load(void)
         for (int i = 0; i < dsh[o].ndim; i++) dsz[o] *= dsh[o].dims[i];
         dout[o] = malloc(sizeof(float) * dsz[o]);
     }
-    pose_npts = cur->task == TASK_HANDS ? 21 : 478;
+    pose_npts = IS_HAND ? 21 : 478;
     flag_logit = cur->task == TASK_FACE;              /* face mesh gives a logit, hands a probability */
     n_roi = 0; det_skip = 0;
     memset(pres, 0, sizeof pres);
+    if (cur->task == TASK_AIRWRITE && airwrite_load() < 0) return -1;
     return 0;
 }
 
@@ -98,7 +109,7 @@ static roi_t make_roi(float cx, float cy, float w, float h, float rot, float sca
 /* detector on the whole frame -> ROIs (frame pixels) */
 static int pose_detect(roi_t *out, int maxn)
 {
-    const int R = cur->task == TASK_HANDS ? 18 : 16;     /* box 4 + keypoints */
+    const int R = IS_HAND ? 18 : 16;     /* box 4 + keypoints */
     typedef struct { float score, cx, cy, w, h, ax, ay, bx, by; } cand_t;
     cand_t c[16];
     int nc = 0;
@@ -118,7 +129,7 @@ static int pose_detect(roi_t *out, int maxn)
             int cell = i / A;
             float ax = (cell % G + 0.5f) / G * det_S, ay = (cell / G + 0.5f) / G * det_S;
             const float *g = &dout[b][i * R];
-            int k2 = cur->task == TASK_HANDS ? 8 : 6;      /* hands: wrist -> middle finger; face: right -> left eye */
+            int k2 = IS_HAND ? 8 : 6;      /* hands: wrist -> middle finger; face: right -> left eye */
             cand_t d = { sigm(dout[o][i]), ax + g[0], ay + g[1], g[2], g[3], ax + g[4], ay + g[5], ax + g[k2], ay + g[k2 + 1] };
             if (nc < 16) c[nc++] = d;
             else {
@@ -144,7 +155,7 @@ static int pose_detect(roi_t *out, int maxn)
         if (!keep) continue;
         float cx = (c[a].cx - ox) / r, cy = (c[a].cy - oy) / r, w = c[a].w / r, h = c[a].h / r;
         float vx = c[a].bx - c[a].ax, vy = c[a].by - c[a].ay;
-        if (cur->task == TASK_HANDS)
+        if (IS_HAND)
             out[n++] = make_roi(cx, cy, w, h, wrap_pi(PI_F / 2 - atan2f(-vy, vx)), 2.6f, -0.5f);
         else
             out[n++] = make_roi(cx, cy, w, h, wrap_pi(-atan2f(-vy, vx)), 1.5f, 0.0f);
@@ -194,7 +205,7 @@ static bool pose_landmarks(const roi_t *ro, float (*pt)[2])
 static bool roi_from_points(float (*pt)[2], roi_t *out)
 {
     static const int HAND_IDX[] = { 0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18 };
-    const bool hand = cur->task == TASK_HANDS;
+    const bool hand = IS_HAND;
     int n = hand ? 12 : pose_npts;
     float rot = hand ? wrap_pi(PI_F / 2 - atan2f(-(pt[9][1] - pt[0][1]), pt[9][0] - pt[0][0]))
                      : wrap_pi(-atan2f(-(pt[263][1] - pt[33][1]), pt[263][0] - pt[33][0]));
@@ -269,7 +280,7 @@ static int pose_thread(void *arg)
         roi_t keep[MAXP];
         for (int i = 0; i < n_roi; i++) {
             if (!pose_landmarks(&roi[i], pr->pt[k])) continue;
-            if (cur->task == TASK_HANDS) pr->up[k] = fingers_up(pr->pt[k]);
+            if (IS_HAND) pr->up[k] = fingers_up(pr->pt[k]);
             else pr->ear = eye_ear(pr->pt[k]);
             if (roi_from_points(pr->pt[k], &keep[k])) k++;
         }
@@ -277,6 +288,7 @@ static int pose_thread(void *arg)
         n_roi = k;
         pr->n = k;
         pr->t = pose_frame_t;
+        if (cur->task == TASK_AIRWRITE) airwrite_step(pr);   /* pen, strokes, digit model (slot 2) */
         pres_i = nxt;
         ai_us = papp_time_us() - t0;
         ai_state = 0;
@@ -303,6 +315,7 @@ static void pose_draw(char *lab, int labn, uint16_t *lab_col)
     static const uint8_t BONES[][2] = { {0,1},{1,2},{2,3},{3,4},{0,5},{5,6},{6,7},{7,8},{5,9},{9,10},{10,11},{11,12},
                                         {9,13},{13,14},{14,15},{15,16},{13,17},{17,18},{18,19},{19,20},{0,17} };
     const pose_res_t *pr = &pres[pres_i];
+    if (cur->task == TASK_AIRWRITE) { airwrite_draw(lab, labn, lab_col); return; }
     if (cur->task == TASK_HANDS) {
         int total = 0;
         for (int h = 0; h < pr->n; h++) {

@@ -114,7 +114,8 @@ static void btn_back(void)
 /* ══ models ══════════════════════════════════════════════════════════════ */
 typedef struct {
     char file[96], name[40], base[40], labels[MAXL][24];
-    int nlabels, task;          /* 0 yolo, 1 cls, 2 hands, 3 face */
+    int nlabels, task;          /* 0 yolo, 1 cls, 2 hands, 3 face, 4 airwrite */
+    int mirror;                 /* 1 = picture flipped left-right (camera facing you) */
     float conf, scale, offset, closed, seconds;
 } model_t;
 static model_t model;
@@ -136,7 +137,7 @@ static bool load_desc(const char *path, model_t *m)
     if (l < 7 || strcasecmp(base + l - 6, ".espdl")) return false;
     snprintf(m->name, sizeof m->name, "%.*s", (int)(l - 6), base);
     snprintf(m->base, sizeof m->base, "%s", m->name);
-    m->conf = 0.5f; m->scale = 1.0f / 255.0f; m->offset = 0; m->closed = 0.2f; m->seconds = 5;
+    m->conf = 0.5f; m->scale = 1.0f / 255.0f; m->offset = 0; m->closed = 0.2f; m->seconds = 5; m->mirror = -1;
     char txt[110];
     snprintf(txt, sizeof txt, "%.*s.txt", (int)(strlen(path) - 6), path);
     FILE *f = fopen(txt, "r");
@@ -148,7 +149,8 @@ static bool load_desc(const char *path, model_t *m)
         if (!v) continue;
         *v++ = 0;
         if (!strcmp(line, "name")) snprintf(m->name, sizeof m->name, "%s", v);
-        else if (!strcmp(line, "task")) m->task = !strcmp(v, "cls") ? 1 : !strcmp(v, "hands") ? 2 : !strcmp(v, "face") ? 3 : 0;
+        else if (!strcmp(line, "task")) m->task = !strcmp(v, "cls") ? 1 : !strcmp(v, "hands") ? 2 : !strcmp(v, "face") ? 3 : !strcmp(v, "airwrite") ? 4 : 0;
+        else if (!strcmp(line, "mirror")) m->mirror = atoi(v) ? 1 : 0;
         else if (!strcmp(line, "closed")) m->closed = strtof(v, NULL);
         else if (!strcmp(line, "seconds")) m->seconds = strtof(v, NULL);
         else if (!strcmp(line, "conf")) m->conf = strtof(v, NULL);
@@ -159,6 +161,7 @@ static bool load_desc(const char *path, model_t *m)
                 snprintf(m->labels[m->nlabels++], 24, "%s", t);
     }
     fclose(f);
+    if (m->mirror < 0) m->mirror = m->task == 4;         /* Air Writing: like a mirror by default */
     return true;
 }
 
@@ -330,6 +333,7 @@ static int ai_thread(void *arg)
 }
 
 #include "pose.c"
+#include "airwrite.c"
 
 /* ══ screens ═════════════════════════════════════════════════════════════ */
 static const uint16_t COLS[] = { 0x07E0, 0xF81F, 0xFFE0, 0x07FF, 0xFD20, 0x801F, 0xF800, 0x041F };
@@ -604,15 +608,18 @@ static bool fetch_model(const papp_if_net_t *net, const remote_t *r, papp_surfac
     char path[128];
     snprintf(path, sizeof path, MODELS "/%s.txt", r->base);
     if (r->txt_url[0]) http_get(net, r->txt_url, path, NULL, 0, NULL, NULL);   /* the description (optional) */
-    char lm_name[80], lm_url[200];                    /* hands / face models: the landmark model <base>.lm */
-    snprintf(lm_name, sizeof lm_name, "\"name\":\"%s.lm\"", r->base);
+    /* the model's other parts: <base>.lm = landmark model (hands / face), <base>.dig = digit model (Air Writing) */
+    static const char *const parts[] = { "lm", "dig" };
     char *ext = strstr(r->url, ".espdl");
-    if (strstr(listing, lm_name) && ext) {
-        snprintf(lm_url, sizeof lm_url, "%.*s.lm%s", (int)(ext - r->url), r->url, ext + 6);
-        snprintf(path, sizeof path, MODELS "/%s.lm", r->base);
+    for (unsigned i = 0; i < sizeof parts / sizeof parts[0] && ext; i++) {
+        char part_name[80], part_url[200];
+        snprintf(part_name, sizeof part_name, "\"name\":\"%s.%s\"", r->base, parts[i]);
+        if (!strstr(listing, part_name)) continue;
+        snprintf(part_url, sizeof part_url, "%.*s.%s%s", (int)(ext - r->url), r->url, parts[i], ext + 6);
+        snprintf(path, sizeof path, MODELS "/%s.%s", r->base, parts[i]);
         char t[80];
-        snprintf(t, sizeof t, "%s (2/2)", title);
-        if (http_get(net, lm_url, path, NULL, 0, s, t) <= 0) return false;
+        snprintf(t, sizeof t, "%s (%s)", title, parts[i]);
+        if (http_get(net, part_url, path, NULL, 0, s, t) <= 0) return false;
     }
     snprintf(path, sizeof path, MODELS "/%s.espdl", r->base);
     return http_get(net, r->url, path, NULL, 0, s, title) == r->size;
@@ -781,6 +788,7 @@ int main(int argc, char **argv)
             screen = LIST;
             continue;
         }
+        if (tap && cur->task == TASK_AIRWRITE) airwrite_touch(tx, ty);
         papp_cam_info_t ci;
         cam->info(&ci);
         px = papp_disp_lock(s, &stride);
@@ -796,6 +804,11 @@ int main(int argc, char **argv)
         int r = cam->frame(px, W, H, stride, &seq, 200);
         /* no new frame: present nothing, the screen keeps showing the last good frame (no flicker, no copy) */
         if (r != 1) continue;
+        if (cur->mirror > 0)                     /* camera facing you: show it like a mirror */
+            for (int y = 0; y < H; y++) {
+                uint16_t *row = &px[y * stride];
+                for (int a = 0, b = W - 1; a < b; a++, b--) { uint16_t t = row[a]; row[a] = row[b]; row[b] = t; }
+            }
         if (ai_state == 0) {                     /* hand the AI thread a copy of this frame */
             for (int y = 0; y < H; y++) memcpy(&ai_frame[y * W], &px[y * stride], W * 2);
             pose_frame_t = papp_time_us();

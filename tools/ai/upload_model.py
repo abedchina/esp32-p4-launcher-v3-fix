@@ -46,6 +46,6 @@ if __name__ == '__main__':
         for ext in ('.espdl', '.txt'):
             if not os.path.exists(base + ext):
                 raise SystemExit('missing ' + base + ext)
-        for ext in ('.espdl', '.lm', '.txt'):              # .lm = landmark model of hands / face models
+        for ext in ('.espdl', '.lm', '.dig', '.txt'):      # .lm = landmarks (hands / face), .dig = Air Writing digits
             if os.path.exists(base + ext):
                 upload(base + ext)
