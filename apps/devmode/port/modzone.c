@@ -6,6 +6,8 @@
  *   p4.zone.guard()       # code 2: a PERSON whose feet are in the place = alarm (entered() etc.);
  *                         # nothing while the camera does not see what the photo shows (ready())
  *   p4.zone.people()      # people the model sees now
+ *   p4.zone.sound(False)  # no siren (default True: a siren on the speaker while someone is inside)
+ *   p4.zone.siren(2)      # the siren for 2 s now (try the speaker / volume)
  * guard() uses Espressif's pedestrian model: /sd/models/person.espdl + person.txt (task=pico).
  *
  * Any change in the zone instead of people (no model):
@@ -144,12 +146,14 @@ static void do_save(const uint16_t *px, int stride)
 }
 
 /* does the camera see what the photo shows? The best shift of the picture against the photo
- * (normalised correlation, so light does not matter) must be ~0 and the match good; people in
- * the room lower the match a little but do not shift it. */
-static bool place_ok(const uint16_t *px, int stride)
+ * (normalised correlation, so light does not matter). Where the model sees people is left out:
+ * the kids walking through the room are not the room. -> 1 in place, 0 not, 2 not sure (keep). */
+#define PLACE_GOOD 0.45f
+#define PLACE_BAD  0.30f
+static int place_check(const uint16_t *px, int stride)
 {
     /* whole numbers only: the P4 has no hardware for double, and this runs in the screen thread */
-    static uint8_t cur[AW * AH], ref[AW * AH];
+    static uint8_t cur[AW * AH], ref[AW * AH], skip[AW * AH];
     for (int y = 0; y < AH; y++)
         for (int x = 0; x < AW; x++) {
             int c = 0, r = 0;
@@ -161,30 +165,93 @@ static bool place_ok(const uint16_t *px, int stride)
             cur[y * AW + x] = (uint8_t)(c >> 2);
             ref[y * AW + x] = (uint8_t)(r >> 2);
         }
-    /* the photo's sums do not depend on the shift */
-    int32_t sa = 0, saa = 0, n = 0;
-    for (int y = ASH; y < AH - ASH; y++)
-        for (int x = ASH; x < AW - ASH; x++) { int a = ref[y * AW + x]; sa += a; saa += a * a; n++; }
-    float va = (float)n * saa - (float)sa * sa;
+    memset(skip, 0, sizeof skip);
+    const int cw = CW / AW, ch = CH / AH;
+    for (int i = 0; i < s_np; i++) {                      /* people (a bit bigger) are left out */
+        int x0 = (int)(s_people[i][0] - s_people[i][2] * 0.1f) / cw, y0 = (int)(s_people[i][1] - s_people[i][3] * 0.1f) / ch;
+        int x1 = (int)(s_people[i][0] + s_people[i][2] * 1.1f) / cw, y1 = (int)(s_people[i][1] + s_people[i][3] * 1.1f) / ch;
+        for (int y = y0 < 0 ? 0 : y0; y <= y1 && y < AH; y++)
+            for (int x = x0 < 0 ? 0 : x0; x <= x1 && x < AW; x++) skip[y * AW + x] = 1;
+    }
     float best = -2;
     int bx = 99, by = 99;
     for (int dy = -ASH; dy <= ASH; dy++)
         for (int dx = -ASH; dx <= ASH; dx++) {
-            int32_t sb = 0, sbb = 0, sab = 0;
+            int32_t sa = 0, saa = 0, sb = 0, sbb = 0, sab = 0, n = 0;
             for (int y = ASH; y < AH - ASH; y++) {
                 const uint8_t *ra = &ref[y * AW + ASH], *rb = &cur[(y + dy) * AW + ASH + dx];
-                for (int x = 0; x < AW - 2 * ASH; x++) { int b = rb[x]; sb += b; sbb += b * b; sab += ra[x] * b; }
+                const uint8_t *sk = &skip[(y + dy) * AW + ASH + dx];
+                for (int x = 0; x < AW - 2 * ASH; x++) {
+                    if (sk[x]) continue;
+                    int a = ra[x], b = rb[x];
+                    sa += a; saa += a * a; sb += b; sbb += b * b; sab += a * b; n++;
+                }
             }
-            float vb = (float)n * sbb - (float)sb * sb;
+            if (n < 300) continue;                        /* most of the picture hidden: no answer */
+            float va = (float)n * saa - (float)sa * sa, vb = (float)n * sbb - (float)sb * sb;
             float ncc = va > 1 && vb > 1 ? ((float)n * sab - (float)sa * sb) / sqrtf(va * vb) : 0;
             if (ncc > best) { best = ncc; bx = dx; by = dy; }
         }
     s_place_ncc = best;
+    if (best < -1) return 2;
+    bool inner = abs(bx) < ASH && abs(by) < ASH;
     /* a good match not at the edge of the search = the same view, maybe moved a little:
      * the zone follows the picture (cur at y + dy shows what the photo has at y) */
-    bool ok = best >= 0.5f && abs(bx) < ASH && abs(by) < ASH;
-    if (ok) { s_offx = bx * (CW / AW); s_offy = by * (CH / AH); }
-    return ok;
+    if (best >= PLACE_GOOD && inner) { s_offx = bx * cw; s_offy = by * ch; return 1; }
+    if (best < PLACE_BAD || !inner) return 0;
+    return 2;
+}
+
+/* the siren on the board's speaker while a person is in the zone (p4.zone.sound(False) = silent):
+ * its own thread, so the screen never waits for the audio */
+static papp_thread_t *s_snd_th;
+static volatile bool s_snd_run, s_snd_on = true;
+static volatile int64_t s_siren_until;          /* p4.zone.siren(seconds): a test of the speaker */
+
+static int siren_thread(void *arg)
+{
+    (void)arg;
+    uint32_t rate = papp_audio_output_rate();
+    if (!rate) return 0;
+    papp_audio_cfg_t cfg = { .rate = rate, .channels = 1, .format = PAPP_AUDIO_S16, .latency_ms = 60 };
+    papp_audio_stream_t *st = papp_audio_open(&cfg);
+    if (!st) return 0;
+    static int16_t buf[480];
+    float ph = 0;
+    uint32_t t = 0;
+    bool was = false;
+    while (s_snd_run) {
+        if (!((s_guard && s_in && s_snd_on) || papp_time_us() < s_siren_until)) {
+            if (was) { papp_audio_clear(st); was = false; }
+            papp_delay_ms(20);
+            continue;
+        }
+        was = true;
+        for (int i = 0; i < 480; i++, t++) {             /* 700 -> 1300 -> 700 Hz every second */
+            float u = (float)(t % rate) / rate, f = 700 + 600 * (u < 0.5f ? u * 2 : 2 - u * 2);
+            ph += 6.2831853f * f / rate;
+            if (ph > 6.2831853f) ph -= 6.2831853f;
+            buf[i] = (int16_t)(sinf(ph) * 14000);
+        }
+        papp_audio_write(st, buf, 480, 50);
+    }
+    papp_audio_close(st);
+    return 0;
+}
+
+static void siren_start(void)
+{
+    if (s_snd_th) return;
+    s_snd_run = true;
+    papp_thread_cfg_t tc = { .name = "siren", .stack_size = 4096, .prio = PAPP_PRIO_NORMAL, .core = -1 };
+    s_snd_th = papp_thread_create(siren_thread, NULL, &tc);
+}
+
+static void siren_stop(void)
+{
+    s_snd_run = false;
+    if (s_snd_th) papp_thread_join(s_snd_th, 1000, NULL);
+    s_snd_th = NULL;
 }
 
 #define GUARD_OUT_US 2500000                    /* a person counts as gone after 2.5 s not seen in the zone:
@@ -197,10 +264,12 @@ static void guard_frame(const uint16_t *px, int stride)
     if (s_in && s_place == 1 && now - s_last_hit_t > GUARD_OUT_US) { s_in = false; s_ev_out++; }
     if (now - s_place_t > 700000) {                       /* the camera's place, ~1.5 times a second */
         s_place_t = now;
-        int ok = place_ok(px, stride);
-        if (s_place < 0) s_place = ok;
-        else if (ok == s_place) s_place_votes = 0;
-        else if (++s_place_votes >= 2) { s_place = ok; s_place_votes = 0; }
+        int r = place_check(px, stride);                  /* 1 in place, 0 not, 2 not sure */
+        if (r == 2) s_place_votes = 0;                    /* not sure: keep what we had */
+        else if (s_place < 0) s_place = r;
+        else if (r == s_place) s_place_votes = 0;
+        else if (r == 1) { s_place = 1; s_place_votes = 0; }          /* back in place: at once */
+        else if (++s_place_votes >= 3) { s_place = 0; s_place_votes = 0; }   /* lost: 3 bad checks (~2 s) */
     }
     float b[8][5];
     uint32_t seq;
@@ -393,6 +462,7 @@ void dm_zone_stop(void)
     s_watch = false;
     s_drawing = false;
     s_guard = false;
+    siren_stop();
     s_place = -1; s_place_votes = 0; s_np = 0; s_offx = s_offy = 0;
     s_count = 0;
     for (int i = 0; i < 100 && __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST); i++) papp_delay_ms(2);
@@ -610,6 +680,7 @@ static mp_obj_t zone_guard(void)
     s_place = -1; s_place_votes = 0; s_place_t = 0; s_np = 0;
     s_ref = ref;
     s_guard = true;
+    siren_start();
     mp_printf(&mp_plat_print, "guarding: a person whose feet are in the place = alarm (nothing while the camera is not in place)\n");
     return mp_const_none;
 }
@@ -620,6 +691,26 @@ static MP_DEFINE_CONST_FUN_OBJ_0(zone_ready_obj, zone_ready);
 
 static mp_obj_t zone_people(void) { return MP_OBJ_NEW_SMALL_INT(s_guard ? s_np : 0); }
 static MP_DEFINE_CONST_FUN_OBJ_0(zone_people_obj, zone_people);
+
+/* sound(False) = no siren, sound(True) = siren on the speaker during an alarm (the default) */
+static mp_obj_t zone_sound(size_t n_args, const mp_obj_t *args)
+{
+    if (n_args) s_snd_on = mp_obj_is_true(args[0]);
+    return mp_obj_new_bool(s_snd_on);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_sound_obj, 0, 1, zone_sound);
+
+/* siren(seconds): the siren now (to try the speaker and its volume) */
+static mp_obj_t zone_siren(size_t n_args, const mp_obj_t *args)
+{
+    float sec = n_args ? mp_obj_get_float(args[0]) : 2;
+    if (sec > 30) sec = 30;
+    if (!papp_audio_output_rate()) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("this board has no speaker"));
+    siren_start();
+    s_siren_until = papp_time_us() + (int64_t)(sec * 1000000);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zone_siren_obj, 0, 1, zone_siren);
 
 static void need_watch(void)
 {
@@ -677,6 +768,8 @@ static const mp_rom_map_elem_t zone_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_guard), MP_ROM_PTR(&zone_guard_obj) },
     { MP_ROM_QSTR(MP_QSTR_ready), MP_ROM_PTR(&zone_ready_obj) },
     { MP_ROM_QSTR(MP_QSTR_people), MP_ROM_PTR(&zone_people_obj) },
+    { MP_ROM_QSTR(MP_QSTR_sound), MP_ROM_PTR(&zone_sound_obj) },
+    { MP_ROM_QSTR(MP_QSTR_siren), MP_ROM_PTR(&zone_siren_obj) },
     { MP_ROM_QSTR(MP_QSTR_watch), MP_ROM_PTR(&zone_watch_obj) },
     { MP_ROM_QSTR(MP_QSTR_inside), MP_ROM_PTR(&zone_inside_obj) },
     { MP_ROM_QSTR(MP_QSTR_entered), MP_ROM_PTR(&zone_entered_obj) },
