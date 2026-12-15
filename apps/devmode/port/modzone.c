@@ -65,6 +65,15 @@ static int64_t s_big_since;                     /* most of the zone changed sinc
 static volatile int s_save_req;                 /* 1 asked, 2 done, -1 failed */
 static char s_save_name[32];
 
+/* p4.camera.jpeg(): the camera's own JPEG of the newest frame, handed to Python in memory
+ * (live video over Wi-Fi, nothing on the card). Taken in the screen thread like everything
+ * else that touches the camera. */
+#define JPG_MAX (512 * 1024)
+static uint8_t *s_jpg;                          /* JPG_MAX, allocated by the first jpeg() */
+static volatile int s_jpg_req;                  /* 1 asked, 2 ready, -1 failed */
+static volatile int s_jpg_len;
+static uint32_t s_jpg_seq;
+
 static volatile int d_x0, d_y0, d_x1, d_y1;     /* the zone being drawn with a finger */
 static volatile bool d_down;
 static volatile int s_count;                    /* setup(): 3, 2, 1 before the photo (0 = none) */
@@ -299,6 +308,12 @@ void dm_zone_frame(const uint16_t *px, int stride)
 {
     __atomic_store_n(&s_busy, true, __ATOMIC_SEQ_CST);
     if (s_save_req == 1) do_save(px, stride);
+    if (s_jpg_req == 1 && s_jpg) {                        /* a new frame just came: its JPEG is there */
+        const papp_if_cam_t *cam = papp_cam();
+        int n = cam ? cam->jpeg(s_jpg, JPG_MAX, &s_jpg_seq, 30) : -1;
+        if (n > 0) { s_jpg_len = n; s_jpg_req = 2; }
+        else if (n < 0) s_jpg_req = -1;                   /* 0 = not yet: the next frame tries again */
+    }
     if (s_guard && s_ref) guard_frame(px, stride);
     if (s_watch && !s_drawing && s_ref) {
         int x0 = s_zx / 4, y0 = s_zy / 4, x1 = (s_zx + s_zw) / 4, y1 = (s_zy + s_zh) / 4;
@@ -468,6 +483,9 @@ void dm_zone_stop(void)
     for (int i = 0; i < 100 && __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST); i++) papp_delay_ms(2);
     papp_free(s_ref);
     s_ref = NULL;
+    s_jpg_req = 0;
+    papp_free(s_jpg);
+    s_jpg = NULL;
     s_in = false; s_hit = s_quiet = 0; s_amount10 = 0; s_big_since = 0;
     s_ev_in = s_ev_out = 0; s_took_in = s_took_out = 0;
     memset(s_mask, 0, sizeof s_mask);
@@ -520,6 +538,25 @@ static mp_obj_t cam_save(mp_obj_t name_o)
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(cam_save_obj, cam_save);
 
+/* p4.camera.jpeg() -> bytes: the newest picture (640 x 480 JPEG), not saved anywhere.
+ * Each call waits for a NEW frame, so a loop of jpeg() + send is live video. */
+static mp_obj_t cam_jpeg(void)
+{
+    cam_on();
+    if (!s_jpg) {
+        s_jpg = papp_alloc(JPG_MAX, PAPP_MEM_LARGE, 64);
+        if (!s_jpg) mp_raise_OSError(MP_ENOMEM);
+    }
+    s_jpg_req = 1;
+    int64_t end = papp_time_us() + 6000000;               /* the first picture after on() takes a moment */
+    while (s_jpg_req == 1 && papp_time_us() < end) { papp_delay_ms(2); mp_handle_pending(true); }
+    int r = s_jpg_req;
+    s_jpg_req = 0;
+    if (r != 2) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("no picture - is the USB camera connected?"));
+    return mp_obj_new_bytes(s_jpg, (size_t)s_jpg_len);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(cam_jpeg_obj, cam_jpeg);
+
 static mp_obj_t cam_photos(void)
 {
     mp_obj_t list = mp_obj_new_list(0, NULL);
@@ -541,6 +578,7 @@ static const mp_rom_map_elem_t cam_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_camera) },
     { MP_ROM_QSTR(MP_QSTR_on), MP_ROM_PTR(&cam_on_obj) },
     { MP_ROM_QSTR(MP_QSTR_save), MP_ROM_PTR(&cam_save_obj) },
+    { MP_ROM_QSTR(MP_QSTR_jpeg), MP_ROM_PTR(&cam_jpeg_obj) },
     { MP_ROM_QSTR(MP_QSTR_photos), MP_ROM_PTR(&cam_photos_obj) },
 };
 static MP_DEFINE_CONST_DICT(cam_globals, cam_globals_table);
