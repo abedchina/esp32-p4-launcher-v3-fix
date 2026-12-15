@@ -536,7 +536,10 @@ static mp_obj_t ble_gatts_notify(size_t n_args, const mp_obj_t *args)
     mp_buffer_info_t b;
     mp_get_buffer_raise(data, &b, MP_BUFFER_READ);
     if (n_args > 3 && args[3] != mp_const_none) val_store(args[2], data);
-    ble_check(ble()->notify(c, h, b.buf, b.len));
+    int r = ble()->notify(c, h, b.buf, b.len);
+    /* the launcher sends only to a client that turned notifications on (CCCD); on an ESP32 this
+     * is no error either: the value is kept, the client reads it or subscribes later */
+    if (r != PAPP_E_NOT_CONNECTED) ble_check(r);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(ble_gatts_notify_obj, 3, 4, ble_gatts_notify);
