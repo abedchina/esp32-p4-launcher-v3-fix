@@ -26,6 +26,9 @@ static const char *TAG = "bsp_buttons";
 #define ADC_HIGH     2800
 #define ADC_MID_LO   1200
 #define ADC_MID_HI   2200
+/* An analog pad pin above this with the internal pull-up has nothing on it (the
+ * pad's ladder would hold it well below; an open pin goes to ~4095) */
+#define PAD_OPEN_PIN 3500
 
 /* Paddle pot range measured in the reference (Phase 35) */
 #define PADDLE_RAW_MIN  5
@@ -90,12 +93,16 @@ esp_err_t bsp_buttons_init(void)
     if (s_battery) board_set_cap(BSP_CAP_BATTERY);
 
     /* Some pads lose the R1 pull-down (bad joint on R2), so a failed detect alone
-     * does not disable the pad: with internal pull-downs on the analog pins, an
-     * absent pad reads ~0 everywhere, so the pad is enabled when they are quiet. */
+     * does not disable the pad. The analog pins decide then: the pad's resistor
+     * ladder holds each one low, so it reads low with an internal pull-down AND
+     * with an internal pull-up. An open pin (bare header, or a carrier PCB that
+     * routes these GPIOs to its pin rows) reads low with the pull-down but goes
+     * to the rail with the pull-up - that is "no pad". Without the pull-up test
+     * a carrier's open traces enabled the pad and their noise pressed buttons. */
     if (!pad_detect()) {
         const int apins[] = { BOARD_PAD_JOY_LR, BOARD_PAD_JOY_UD, BOARD_PAD_AB };
         adc_channel_t chs[3];
-        int worst = 0;
+        int worst = 0, open = 0;
         for (size_t i = 0; i < 3; i++) {
             if (!adc_channel(apins[i], &chs[i])) { worst = 4095; continue; }
             gpio_pulldown_en(apins[i]);         /* after the ADC setup, which clears pulls */
@@ -106,9 +113,16 @@ esp_err_t bsp_buttons_init(void)
             if (v > worst) worst = v;
         }
         for (size_t i = 0; i < 3; i++) gpio_pulldown_dis(apins[i]);
-        if (worst > 600) {
-            ESP_LOGI(TAG, "GPIO gamepad not connected (GPIO %d high with pull-up, analog %d)",
-                     BOARD_PAD_DETECT, worst);
+        if (worst <= 600) {
+            for (size_t i = 0; i < 3; i++) gpio_pullup_en(apins[i]);
+            vTaskDelay(pdMS_TO_TICKS(5));
+            for (size_t i = 0; i < 3; i++)
+                if (adc_read(chs[i]) > PAD_OPEN_PIN) open++;
+            for (size_t i = 0; i < 3; i++) gpio_pullup_dis(apins[i]);
+        }
+        if (worst > 600 || open > 0) {
+            ESP_LOGI(TAG, "GPIO gamepad not connected (GPIO %d high with pull-up, analog %d, %d open)",
+                     BOARD_PAD_DETECT, worst, open);
             return s_paddle ? ESP_OK : ESP_ERR_NOT_FOUND;
         }
         ESP_LOGW(TAG, "GPIO gamepad: GPIO %d high with pull-up (R2 pull-down missing?) - pad enabled anyway",
