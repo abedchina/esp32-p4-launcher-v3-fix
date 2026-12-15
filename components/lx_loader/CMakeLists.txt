@@ -3,7 +3,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES papp_abi esp_mm
-    PRIV_REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_uart esp_driver_spi esp_driver_i2c esp_driver_rmt esp_driver_pcnt
+    PRIV_REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_uart esp_driver_spi esp_driver_i2c esp_driver_rmt esp_driver_pcnt esp_driver_i2s esp_driver_twai
                   lx_cam lx_ai lx_common bsp lx_comp lx_audio lx_input esp_timer heap esp_system lx_ui lx_net lwip mbedtls esp_hw_support bt espressif__esp_hosted
 )
 

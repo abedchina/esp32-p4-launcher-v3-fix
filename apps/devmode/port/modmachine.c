@@ -3,6 +3,7 @@
  * on the launcher's IO service (only the header pins 28-35 and 49-52; 3.3 V).
  * Written to behave like MicroPython on an ESP32, so students' code carries over.
  */
+#include <stddef.h>
 #include <string.h>
 #include "py/runtime.h"
 #include "py/mphal.h"
@@ -32,7 +33,7 @@ static void check(int r, int gpio)
 const papp_if_io_t *dm_io2(void)
 {
     const papp_if_io_t *p = io();
-    if (p->hdr.version < 2 || p->hdr.size < sizeof(papp_if_io_t))
+    if (p->hdr.version < 2 || p->hdr.size < offsetof(papp_if_io_t, pulses_out))
         mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.35 or newer)"));
     return p;
 }
@@ -47,12 +48,19 @@ MP_REGISTER_ROOT_POINTER(mp_obj_t dm_timer[8]);
 static int s_irq_count, s_timer_count;
 
 void dm_hw3_reset(void);
-extern const mp_obj_type_t dm_counter_type, dm_encoder_type, dm_wdt_type;
+void dm_net_reset(void);
+void dm_ble_reset(void);
+void dm_ble_poll(void);
+void dm_hw4_reset(void);
+extern const mp_obj_type_t dm_counter_type, dm_encoder_type, dm_wdt_type, dm_i2s_type, dm_can_type;
 
 void dm_machine_reset(void)
 {
     if (papp_io()) papp_io()->all_off();
     dm_hw3_reset();
+    dm_hw4_reset();
+    dm_net_reset();
+    dm_ble_reset();
     for (int i = 0; i < 64; i++) { MP_STATE_PORT(dm_irq_handler)[i] = MP_OBJ_NULL; MP_STATE_PORT(dm_irq_pin)[i] = MP_OBJ_NULL; }
     for (int i = 0; i < DM_NTIMER; i++) MP_STATE_PORT(dm_timer)[i] = MP_OBJ_NULL;
     s_irq_count = s_timer_count = 0;
@@ -896,6 +904,7 @@ MP_DEFINE_CONST_OBJ_TYPE(dm_timer_type, MP_QSTR_Timer, MP_TYPE_FLAG_NONE,
  * become scheduled callbacks (they run between bytecodes, like soft IRQs on a board). */
 void dm_hw_poll(void)
 {
+    dm_ble_poll();
     if (s_irq_count > 0) {
         const papp_if_io_t *p = papp_io();
         uint64_t m = p && p->hdr.version >= 2 ? p->irq_take() : 0;
@@ -1022,6 +1031,8 @@ static const mp_rom_map_elem_t machine_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_Counter), MP_ROM_PTR(&dm_counter_type) },
     { MP_ROM_QSTR(MP_QSTR_Encoder), MP_ROM_PTR(&dm_encoder_type) },
     { MP_ROM_QSTR(MP_QSTR_WDT), MP_ROM_PTR(&dm_wdt_type) },
+    { MP_ROM_QSTR(MP_QSTR_I2S), MP_ROM_PTR(&dm_i2s_type) },
+    { MP_ROM_QSTR(MP_QSTR_CAN), MP_ROM_PTR(&dm_can_type) },
     { MP_ROM_QSTR(MP_QSTR_bitstream), MP_ROM_PTR(&machine_bitstream_obj) },
     { MP_ROM_QSTR(MP_QSTR_dht_readinto), MP_ROM_PTR(&machine_dht_readinto_obj) },
     { MP_ROM_QSTR(MP_QSTR_time_pulse_us), MP_ROM_PTR(&machine_time_pulse_us_obj) },

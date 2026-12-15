@@ -887,8 +887,9 @@ typedef struct {
  * channel, PAPP_E_IO driver error, PAPP_E_UNSUPPORTED no header on this board. */
 
 #define PAPP_IF_IO        PAPP_FOURCC('I', 'O', ' ', ' ')
-#define PAPP_IF_IO_VER    3                 /* v2 (launcher 0.35): irq, bitstream, 1-Wire, DHT;
-                                               v3 (0.36): pulses out/in (IR), counters (PCNT), watchdog */
+#define PAPP_IF_IO_VER    4                 /* v2 (launcher 0.35): irq, bitstream, 1-Wire, DHT;
+                                               v3 (0.36): pulses out/in (IR), counters (PCNT), watchdog;
+                                               v4 (0.37): I2S (external), CAN (TWAI) */
 
 #define PAPP_IO_CAP_DIGITAL  (1u << 0)
 #define PAPP_IO_CAP_ADC      (1u << 1)
@@ -908,6 +909,7 @@ enum {                                      /* papp_io_pin_t.use */
     PAPP_IO_USE_ADC, PAPP_IO_USE_UART, PAPP_IO_USE_SPI,
     PAPP_IO_USE_RMT,                        /* v2: bitstream() output; v3: pulses_out / pulses_in */
     PAPP_IO_USE_COUNTER,                    /* v3: counter_open() input */
+    PAPP_IO_USE_I2S, PAPP_IO_USE_CAN,       /* v4 */
 };
 
 enum {                                      /* irq() triggers (v2) */
@@ -920,6 +922,8 @@ typedef struct {
     uint8_t use;                            /* PAPP_IO_USE_* (by this app)                 */
     uint8_t level;                          /* last level read or written                  */
 } papp_io_pin_t;
+
+struct papp_can_msg;                        /* v4, below */
 
 typedef struct {
     papp_iface_hdr_t hdr;
@@ -973,12 +977,48 @@ typedef struct {
     int      (*wdt)(uint32_t timeout_ms);                /* start / change the watchdog (0 = off): the board restarts
                                                             when wdt_feed() is not called in time; off at app exit */
     void     (*wdt_feed)(void);
+    /* v4 (launcher 0.37) */
+    int      (*i2s_open)(int dir, int sck, int ws, int sd, int mck, uint32_t rate, int bits, int stereo);
+                                                         /* external I2S (I2S1 / I2S2; the board's audio keeps I2S0),
+                                                            standard Philips format, master: PAPP_IO_I2S_TX / RX,
+                                                            bits 16 / 24 / 32, mck -1 = none -> handle 0..1 */
+    int      (*i2s_write)(int h, const void *buf, size_t len, uint32_t timeout_ms);   /* -> bytes queued */
+    int      (*i2s_read)(int h, void *buf, size_t len, uint32_t timeout_ms);          /* -> bytes read */
+    void     (*i2s_close)(int h);
+    int      (*can_open)(int tx, int rx, uint32_t bitrate, int mode);
+                                                         /* TWAI (classic CAN 2.0, needs a 3.3 V transceiver such as
+                                                            SN65HVD230): PAPP_IO_CAN_*; LOOPBACK with tx = rx tests
+                                                            without a transceiver or a second node */
+    int      (*can_filter)(uint32_t id, uint32_t mask, int ext);  /* accept id where (rx ^ id) & mask == 0;
+                                                            mask 0 = all (the default) */
+    int      (*can_send)(const struct papp_can_msg *m, uint32_t timeout_ms);
+    int      (*can_recv)(struct papp_can_msg *m, uint32_t timeout_ms);   /* 1 = a frame, 0 = none in time */
+    int      (*can_info)(int *tx_err, int *rx_err, int *pending);   /* -> PAPP_IO_CAN_ACTIVE..BUS_OFF */
+    int      (*can_recover)(void);                       /* after bus-off */
+    void     (*can_close)(void);
 } papp_if_io_t;
 
 enum {                                      /* counter_open() modes (v3) */
     PAPP_IO_CNT_RISING = 0, PAPP_IO_CNT_FALLING = 1, PAPP_IO_CNT_BOTH = 2,
     PAPP_IO_CNT_ENCODER = 3,                /* quadrature A/B, 4 counts per cycle */
 };
+
+enum { PAPP_IO_I2S_TX = 0, PAPP_IO_I2S_RX = 1 };   /* i2s_open() direction (v4) */
+
+enum {                                      /* can_open() modes (v4) */
+    PAPP_IO_CAN_NORMAL = 0, PAPP_IO_CAN_LISTEN_ONLY = 1,
+    PAPP_IO_CAN_LOOPBACK = 2,               /* own frames come back, no ACK needed */
+};
+enum { PAPP_IO_CAN_ACTIVE = 0, PAPP_IO_CAN_WARNING = 1, PAPP_IO_CAN_PASSIVE = 2, PAPP_IO_CAN_BUS_OFF = 3 };
+
+#define PAPP_CAN_EXT 0x01                   /* papp_can_msg.flags: 29-bit id */
+#define PAPP_CAN_RTR 0x02                   /* remote frame */
+typedef struct papp_can_msg {
+    uint32_t id;
+    uint8_t  len;                           /* 0..8 */
+    uint8_t  flags;                         /* PAPP_CAN_* */
+    uint8_t  data[8];
+} papp_can_msg_t;
 
 /* ── TTY interface ──────────────────────────────────────────────────────── */
 /* The board's USB-C serial port (the COM port a PC sees) as a plain byte stream for an

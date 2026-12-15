@@ -30,6 +30,9 @@
 #include "driver/rmt_tx.h"
 #include "driver/rmt_rx.h"
 #include "driver/pulse_cnt.h"
+#include "driver/i2s_std.h"
+#include "esp_twai.h"
+#include "esp_twai_onchip.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
@@ -91,6 +94,7 @@ static void rmt_close(void);
 static void irq_off(int gpio);
 static bool v3_drop(int gpio);              /* pulses / counter on this pin closed -> true if it had one */
 static void v3_close_all(void);
+static void v4_close_all(void);
 
 /* ── helpers ────────────────────────────────────────────────────────────── */
 
@@ -162,7 +166,10 @@ static void pin_free(pin_t *p)
 }
 
 /* A pin that UART / SPI hold can't be taken for anything else until they close. */
-static bool busy(pin_t *p) { return p->use == PAPP_IO_USE_UART || p->use == PAPP_IO_USE_SPI; }
+static bool busy(pin_t *p)
+{
+    return p->use == PAPP_IO_USE_UART || p->use == PAPP_IO_USE_SPI || p->use == PAPP_IO_USE_I2S || p->use == PAPP_IO_USE_CAN;
+}
 
 static int claim_bus_pin(int gpio, uint8_t use)
 {
@@ -170,6 +177,9 @@ static int claim_bus_pin(int gpio, uint8_t use)
     pin_t *p = find(gpio);
     if (!p || busy(p)) return PAPP_E_ARG;
     pwm_detach(p);
+    if (gpio == s_rmt_gpio) rmt_close();
+    v3_drop(gpio);
+    irq_off(gpio);
     p->use = use;
     hold_pad();
     return 0;
@@ -1264,6 +1274,310 @@ static void v3_close_all(void)
     wdt_stop();
 }
 
+/* ── v4: I2S (external: I2S1 / I2S2; the board's codec keeps I2S0) ──────── */
+
+#define I2S_MAX 2
+
+static struct { i2s_chan_handle_t ch; int8_t pin[4]; uint8_t dir; } s_i2s[I2S_MAX];
+
+static void i2s_free(int h)
+{
+    if (h < 0 || h >= I2S_MAX || !s_i2s[h].ch) return;
+    i2s_channel_disable(s_i2s[h].ch);
+    i2s_del_channel(s_i2s[h].ch);
+    s_i2s[h].ch = NULL;
+    for (int i = 0; i < 4; i++) { free_bus_pin(s_i2s[h].pin[i]); s_i2s[h].pin[i] = -1; }
+}
+
+static int io_i2s_open(int dir, int sck, int ws, int sd, int mck, uint32_t rate, int bits, int stereo)
+{
+    if ((dir != PAPP_IO_I2S_TX && dir != PAPP_IO_I2S_RX) || sck < 0 || ws < 0 || sd < 0 ||
+        sck == ws || sck == sd || ws == sd || (mck >= 0 && (mck == sck || mck == ws || mck == sd)) ||
+        rate < 4000 || rate > 192000 || (bits != 16 && bits != 24 && bits != 32)) return PAPP_E_ARG;
+    SVC_ENTER();
+    lock();
+    int r = PAPP_E_ARG, h, k;
+    int pins[4] = { sck, ws, sd, mck };
+    for (h = 0; h < I2S_MAX && s_i2s[h].ch; h++) {}
+    if (h == I2S_MAX) { r = PAPP_E_LIMIT; goto out; }
+    for (k = 0; k < 4; k++)
+        if (claim_bus_pin(pins[k], PAPP_IO_USE_I2S) < 0) break;
+    if (k < 4) { while (k--) free_bus_pin(pins[k]); goto out; }
+    i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG((i2s_port_t)(I2S_NUM_1 + h), I2S_ROLE_MASTER);
+    cc.dma_desc_num = 6;
+    cc.dma_frame_num = 256;
+    cc.auto_clear = true;                   /* TX: silence when the app is late, not the last buffer again */
+    i2s_chan_handle_t ch = NULL;
+    i2s_data_bit_width_t bw = bits == 16 ? I2S_DATA_BIT_WIDTH_16BIT : bits == 24 ? I2S_DATA_BIT_WIDTH_24BIT
+                                                                                 : I2S_DATA_BIT_WIDTH_32BIT;
+    i2s_std_config_t sc = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(bw, stereo ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = mck >= 0 ? (gpio_num_t)mck : I2S_GPIO_UNUSED,
+            .bclk = (gpio_num_t)sck, .ws = (gpio_num_t)ws,
+            .dout = dir == PAPP_IO_I2S_TX ? (gpio_num_t)sd : I2S_GPIO_UNUSED,
+            .din = dir == PAPP_IO_I2S_RX ? (gpio_num_t)sd : I2S_GPIO_UNUSED,
+        },
+    };
+    if (bits == 24) sc.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_384;   /* 24-bit slots need a multiple of 3 */
+    if (!stereo) sc.slot_cfg.slot_mask = dir == PAPP_IO_I2S_RX ? I2S_STD_SLOT_LEFT     /* mic with L/R to GND */
+                                                               : I2S_STD_SLOT_BOTH;    /* TX: both sides */
+    r = PAPP_E_IO;
+    if (i2s_new_channel(&cc, dir == PAPP_IO_I2S_TX ? &ch : NULL, dir == PAPP_IO_I2S_RX ? &ch : NULL) != ESP_OK) {
+        r = PAPP_E_LIMIT;
+        goto fail;
+    }
+    if (i2s_channel_init_std_mode(ch, &sc) != ESP_OK || i2s_channel_enable(ch) != ESP_OK) {
+        i2s_del_channel(ch);
+        goto fail;
+    }
+    s_i2s[h].ch = ch;
+    s_i2s[h].dir = (uint8_t)dir;
+    for (k = 0; k < 4; k++) s_i2s[h].pin[k] = (int8_t)pins[k];
+    r = h;
+    goto out;
+fail:
+    for (k = 0; k < 4; k++) free_bus_pin(pins[k]);
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_i2s_write(int h, const void *buf, size_t len, uint32_t timeout_ms)
+{
+    if (h < 0 || h >= I2S_MAX || !s_i2s[h].ch || s_i2s[h].dir != PAPP_IO_I2S_TX || (!buf && len)) return PAPP_E_ARG;
+    if (timeout_ms > 1000) timeout_ms = 1000;               /* stays responsive to exit */
+    SVC_ENTER();
+    size_t done = 0;
+    esp_err_t e = i2s_channel_write(s_i2s[h].ch, buf, len, &done, timeout_ms);
+    SVC_LEAVE();
+    return e != ESP_OK && e != ESP_ERR_TIMEOUT ? PAPP_E_IO : (int)done;
+}
+
+static int io_i2s_read(int h, void *buf, size_t len, uint32_t timeout_ms)
+{
+    if (h < 0 || h >= I2S_MAX || !s_i2s[h].ch || s_i2s[h].dir != PAPP_IO_I2S_RX || (!buf && len)) return PAPP_E_ARG;
+    if (timeout_ms > 1000) timeout_ms = 1000;
+    SVC_ENTER();
+    size_t done = 0;
+    esp_err_t e = i2s_channel_read(s_i2s[h].ch, buf, len, &done, timeout_ms);
+    SVC_LEAVE();
+    return e != ESP_OK && e != ESP_ERR_TIMEOUT ? PAPP_E_IO : (int)done;
+}
+
+static void io_i2s_close(int h)
+{
+    SVC_ENTER();
+    lock();
+    i2s_free(h);
+    unlock();
+    SVC_LEAVE();
+}
+
+/* ── v4: CAN (TWAI controller 0, classic CAN 2.0) ───────────────────────── */
+
+#define CAN_RXQ 64
+#define CAN_TXQ 8
+
+static twai_node_handle_t s_can;
+static int8_t s_can_pin[2] = { -1, -1 };
+static papp_can_msg_t s_can_q[CAN_RXQ];     /* filled by the ISR, emptied by can_recv */
+static volatile uint16_t s_can_head, s_can_tail;
+static SemaphoreHandle_t s_can_sem;
+static struct { twai_frame_t f; uint8_t d[8]; volatile bool busy; } s_can_tx[CAN_TXQ];   /* the driver keeps pointers */
+
+static bool IRAM_ATTR can_rx_cb(twai_node_handle_t n, const twai_rx_done_event_data_t *e, void *arg)
+{
+    (void)e; (void)arg;
+    uint8_t d[8];
+    twai_frame_t f = { .buffer = d, .buffer_len = sizeof d };
+    if (twai_node_receive_from_isr(n, &f) != ESP_OK) return false;
+    uint16_t nx = (uint16_t)((s_can_head + 1) % CAN_RXQ);
+    if (nx == s_can_tail) return false;     /* full: the newest frame is dropped */
+    papp_can_msg_t *m = &s_can_q[s_can_head];
+    int len = f.header.rtr ? 0 : (f.header.dlc > 8 ? 8 : f.header.dlc);
+    m->id = f.header.id;
+    m->len = (uint8_t)(f.header.dlc > 8 ? 8 : f.header.dlc);
+    m->flags = (f.header.ide ? PAPP_CAN_EXT : 0) | (f.header.rtr ? PAPP_CAN_RTR : 0);
+    for (int i = 0; i < len; i++) m->data[i] = d[i];
+    s_can_head = nx;
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(s_can_sem, &woke);
+    return woke == pdTRUE;
+}
+
+static bool IRAM_ATTR can_tx_cb(twai_node_handle_t n, const twai_tx_done_event_data_t *e, void *arg)
+{
+    (void)n; (void)arg;
+    for (int i = 0; i < CAN_TXQ; i++)
+        if (e->done_tx_frame == &s_can_tx[i].f) s_can_tx[i].busy = false;
+    return false;
+}
+
+static void can_free(void)
+{
+    if (!s_can) return;
+    twai_node_disable(s_can);               /* fails harmlessly when already bus-off */
+    twai_node_delete(s_can);
+    s_can = NULL;
+    for (int i = 0; i < 2; i++) { free_bus_pin(s_can_pin[i]); s_can_pin[i] = -1; }
+    s_can_head = s_can_tail = 0;
+    for (int i = 0; i < CAN_TXQ; i++) s_can_tx[i].busy = false;
+}
+
+static int io_can_open(int tx, int rx, uint32_t bitrate, int mode)
+{
+    if (tx < 0 || rx < 0 || bitrate < 10000 || bitrate > 1000000 ||
+        mode < PAPP_IO_CAN_NORMAL || mode > PAPP_IO_CAN_LOOPBACK) return PAPP_E_ARG;
+    SVC_ENTER();
+    lock();
+    int r = PAPP_E_ARG;
+    can_free();
+    if (!s_can_sem) s_can_sem = xSemaphoreCreateBinary();
+    if (claim_bus_pin(tx, PAPP_IO_USE_CAN) < 0) goto out;
+    if (rx != tx && claim_bus_pin(rx, PAPP_IO_USE_CAN) < 0) { free_bus_pin(tx); goto out; }
+    twai_onchip_node_config_t nc = {
+        .io_cfg = { .tx = (gpio_num_t)tx, .rx = (gpio_num_t)rx, .quanta_clk_out = -1, .bus_off_indicator = -1 },
+        .bit_timing = { .bitrate = bitrate },
+        .fail_retry_cnt = -1,               /* retransmit until delivered (CAN's normal behaviour) */
+        .tx_queue_depth = CAN_TXQ,
+        .flags = { .enable_listen_only = mode == PAPP_IO_CAN_LISTEN_ONLY,
+                   .enable_self_test = mode == PAPP_IO_CAN_LOOPBACK, .enable_loopback = mode == PAPP_IO_CAN_LOOPBACK },
+    };
+    twai_event_callbacks_t cbs = { .on_rx_done = can_rx_cb, .on_tx_done = can_tx_cb };
+    r = PAPP_E_IO;
+    if (twai_new_node_onchip(&nc, &s_can) != ESP_OK) { s_can = NULL; goto fail; }
+    if (twai_node_register_event_callbacks(s_can, &cbs, NULL) != ESP_OK || twai_node_enable(s_can) != ESP_OK) {
+        twai_node_delete(s_can);
+        s_can = NULL;
+        goto fail;
+    }
+    s_can_pin[0] = (int8_t)tx;
+    s_can_pin[1] = (int8_t)(rx != tx ? rx : -1);
+    s_can_head = s_can_tail = 0;
+    xSemaphoreTake(s_can_sem, 0);
+    r = 0;
+    goto out;
+fail:
+    free_bus_pin(tx);
+    if (rx != tx) free_bus_pin(rx);
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_can_filter(uint32_t id, uint32_t mask, int ext)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0;
+    uint32_t lim = ext ? 0x1FFFFFFF : 0x7FF;
+    if (!s_can) { r = PAPP_E_ARG; goto out; }
+    twai_mask_filter_config_t f = { .id = mask ? id & lim : 0, .mask = mask & lim, .is_ext = ext ? 1 : 0 };
+    twai_node_disable(s_can);
+    if (twai_node_config_mask_filter(s_can, 0, &f) != ESP_OK) r = PAPP_E_ARG;
+    if (twai_node_enable(s_can) != ESP_OK) r = PAPP_E_IO;
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_can_send(const papp_can_msg_t *m, uint32_t timeout_ms)
+{
+    if (!m || m->len > 8 || m->id > ((m->flags & PAPP_CAN_EXT) ? 0x1FFFFFFFu : 0x7FFu)) return PAPP_E_ARG;
+    if (timeout_ms > 1000) timeout_ms = 1000;
+    SVC_ENTER();
+    int r = PAPP_E_ARG;
+    if (!s_can) goto out;
+    int64_t end = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    int i;
+    for (;;) {                              /* a free frame (the driver holds the sent ones until done) */
+        for (i = 0; i < CAN_TXQ && s_can_tx[i].busy; i++) {}
+        if (i < CAN_TXQ) break;
+        if (esp_timer_get_time() >= end) { r = PAPP_E_TIMEOUT; goto out; }   /* nobody ACKs: no other node / transceiver? */
+        vTaskDelay(1);
+    }
+    s_can_tx[i].busy = true;
+    memcpy(s_can_tx[i].d, m->data, m->len);
+    s_can_tx[i].f = (twai_frame_t){ .header = { .id = m->id, .dlc = m->len, .ide = (m->flags & PAPP_CAN_EXT) ? 1 : 0,
+                                                .rtr = (m->flags & PAPP_CAN_RTR) ? 1 : 0 },
+                                    .buffer = s_can_tx[i].d, .buffer_len = (m->flags & PAPP_CAN_RTR) ? 0 : m->len };
+    int64_t left = (end - esp_timer_get_time()) / 1000;
+    esp_err_t e = twai_node_transmit(s_can, &s_can_tx[i].f, left > 0 ? (int)left : 0);
+    if (e != ESP_OK) s_can_tx[i].busy = false;
+    r = e == ESP_OK ? 0 : e == ESP_ERR_TIMEOUT ? PAPP_E_TIMEOUT : e == ESP_ERR_NOT_SUPPORTED ? PAPP_E_UNSUPPORTED : PAPP_E_IO;
+out:
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_can_recv(papp_can_msg_t *m, uint32_t timeout_ms)
+{
+    if (!m) return PAPP_E_ARG;
+    if (timeout_ms > 1000) timeout_ms = 1000;
+    SVC_ENTER();
+    int r = 0;
+    if (!s_can) { r = PAPP_E_ARG; goto out; }
+    int64_t end = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    for (;;) {
+        if (s_can_tail != s_can_head) {
+            *m = s_can_q[s_can_tail];
+            s_can_tail = (uint16_t)((s_can_tail + 1) % CAN_RXQ);
+            r = 1;
+            break;
+        }
+        int64_t left = end - esp_timer_get_time();
+        if (left <= 0) break;
+        xSemaphoreTake(s_can_sem, pdMS_TO_TICKS(left / 1000) + 1);
+    }
+out:
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_can_info(int *tx_err, int *rx_err, int *pending)
+{
+    SVC_ENTER();
+    int r = PAPP_E_ARG;
+    twai_node_status_t st;
+    if (s_can && twai_node_get_info(s_can, &st, NULL) == ESP_OK) {
+        if (tx_err) *tx_err = st.tx_error_count;
+        if (rx_err) *rx_err = st.rx_error_count;
+        r = st.state == TWAI_ERROR_ACTIVE ? PAPP_IO_CAN_ACTIVE : st.state == TWAI_ERROR_WARNING ? PAPP_IO_CAN_WARNING :
+            st.state == TWAI_ERROR_PASSIVE ? PAPP_IO_CAN_PASSIVE : PAPP_IO_CAN_BUS_OFF;
+    }
+    if (pending) *pending = (s_can_head - s_can_tail + CAN_RXQ) % CAN_RXQ;
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_can_recover(void)
+{
+    SVC_ENTER();
+    int r = !s_can ? PAPP_E_ARG : twai_node_recover(s_can) == ESP_OK ? 0 : PAPP_E_IO;
+    SVC_LEAVE();
+    return r;
+}
+
+static void io_can_close(void)
+{
+    SVC_ENTER();
+    lock();
+    can_free();
+    unlock();
+    SVC_LEAVE();
+}
+
+static void v4_close_all(void)
+{
+    for (int h = 0; h < I2S_MAX; h++) i2s_free(h);
+    can_free();
+}
+
 /* ── teardown / emergency stop ──────────────────────────────────────────── */
 
 static void release_all(void)
@@ -1272,6 +1586,7 @@ static void release_all(void)
     spi_close_locked();
     uart_close_locked(1);
     uart_close_locked(2);
+    v4_close_all();                          /* I2S / CAN pins are bus pins: drivers first */
     for (int i = 0; i < I2C_MAXDEV; i++)
         if (s_i2c[i].dev) { i2c_master_bus_rm_device(s_i2c[i].dev); s_i2c[i].dev = NULL; }
     int n = 0;
@@ -1339,4 +1654,15 @@ const papp_if_io_t lx_if_io = {
     .counter_close = io_counter_close,
     .wdt = io_wdt,
     .wdt_feed = io_wdt_feed,
+    .i2s_open = io_i2s_open,
+    .i2s_write = io_i2s_write,
+    .i2s_read = io_i2s_read,
+    .i2s_close = io_i2s_close,
+    .can_open = io_can_open,
+    .can_filter = io_can_filter,
+    .can_send = io_can_send,
+    .can_recv = io_can_recv,
+    .can_info = io_can_info,
+    .can_recover = io_can_recover,
+    .can_close = io_can_close,
 };

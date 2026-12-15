@@ -5,6 +5,7 @@
  *   machine.Counter  pulse counter (PCNT), machine.Encoder quadrature encoder (PCNT)
  *   machine.WDT      watchdog: the board restarts when feed() stops
  */
+#include <stddef.h>
 #include <string.h>
 #include "py/runtime.h"
 #include "py/mperrno.h"
@@ -18,7 +19,7 @@ const papp_if_io_t *dm_io2(void);
 static const papp_if_io_t *io3(void)
 {
     const papp_if_io_t *p = dm_io2();
-    if (p->hdr.version < 3 || p->hdr.size < sizeof(papp_if_io_t))
+    if (p->hdr.version < 3 || p->hdr.size < offsetof(papp_if_io_t, i2s_open))
         mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.36 or newer)"));
     return p;
 }

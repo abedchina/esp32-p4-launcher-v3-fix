@@ -48,11 +48,17 @@
 #define MICROPY_PY_IO                       (1)
 #define MICROPY_PY_IO_IOBASE                (1)
 
-/* not on this port (no VFS, sockets, threads or crypto here) */
+/* asyncio + select: select.poll over the stream objects (sockets) of port/modnet.c */
+#define MICROPY_PY_ASYNCIO                  (1)
+#define MICROPY_PY_SELECT                   (1)
+#define MICROPY_PY_SELECT_POSIX_OPTIMISATIONS (0)
+#define MICROPY_PY_SELECT_SELECT            (1)
+
+/* not on this port (no VFS, threads or crypto here); network / socket / ssl / bluetooth
+ * are port/modnet.c and port/modble.c on the launcher's Wi-Fi and BLE services */
 #define MICROPY_PY_OS                       (0)   /* port/modos.c provides "os" */
 #define MICROPY_PY_MACHINE                  (0)   /* port/modmachine.c provides "machine" */
 #define MICROPY_VFS                         (0)
-#define MICROPY_PY_SELECT                   (0)
 #define MICROPY_PY_SOCKET                   (0)
 #define MICROPY_PY_NETWORK                  (0)
 #define MICROPY_PY_SSL                      (0)
@@ -60,8 +66,7 @@
 #define MICROPY_PY_CRYPTOLIB                (0)
 #define MICROPY_PY_UCTYPES                  (0)
 #define MICROPY_PY_FRAMEBUF                 (1)   /* OLED / LCD drivers (ssd1306) draw with it */
-#define MICROPY_PY_ASYNCIO                  (0)
-#define MICROPY_PY_DEFLATE                  (0)
+#define MICROPY_PY_DEFLATE                 (0)
 #define MICROPY_PY_BTREE                    (0)
 #define MICROPY_PY_WEBSOCKET                (0)
 #define MICROPY_PY_WEBREPL                  (0)
