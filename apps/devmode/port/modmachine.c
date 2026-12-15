@@ -28,9 +28,30 @@ static void check(int r, int gpio)
     mp_raise_OSError(MP_EIO);
 }
 
+/* v2 functions (Pin.irq, bitstream, 1-Wire, DHT): launcher 0.35+ */
+const papp_if_io_t *dm_io2(void)
+{
+    const papp_if_io_t *p = io();
+    if (p->hdr.version < 2 || p->hdr.size < sizeof(papp_if_io_t))
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("update the launcher (0.35 or newer)"));
+    return p;
+}
+
+void dm_check(int r, int gpio) { check(r, gpio); }
+
+/* Pin.irq handlers and running Timers live in root pointers (the GC must see them) */
+#define DM_NTIMER 8
+MP_REGISTER_ROOT_POINTER(mp_obj_t dm_irq_handler[64]);
+MP_REGISTER_ROOT_POINTER(mp_obj_t dm_irq_pin[64]);
+MP_REGISTER_ROOT_POINTER(mp_obj_t dm_timer[8]);
+static int s_irq_count, s_timer_count;
+
 void dm_machine_reset(void)
 {
     if (papp_io()) papp_io()->all_off();
+    for (int i = 0; i < 64; i++) { MP_STATE_PORT(dm_irq_handler)[i] = MP_OBJ_NULL; MP_STATE_PORT(dm_irq_pin)[i] = MP_OBJ_NULL; }
+    for (int i = 0; i < DM_NTIMER; i++) MP_STATE_PORT(dm_timer)[i] = MP_OBJ_NULL;
+    s_irq_count = s_timer_count = 0;
 }
 
 /* ══ Pin ═══════════════════════════════════════════════════════════════════ */
@@ -140,7 +161,41 @@ static mp_obj_t pin_init(size_t n_args, const mp_obj_t *args, mp_map_t *kw)
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(pin_init_obj, 1, pin_init);
 
+/* Pin.irq(handler=None, trigger=Pin.IRQ_FALLING | Pin.IRQ_RISING, hard=False): the handler
+ * runs as a scheduled ("soft") callback with the pin as argument; handler None = off */
+static mp_obj_t pin_irq(size_t n_args, const mp_obj_t *args, mp_map_t *kw)
+{
+    enum { ARG_handler, ARG_trigger, ARG_hard };
+    static const mp_arg_t allowed[] = {
+        { MP_QSTR_handler, MP_ARG_OBJ, { .u_rom_obj = MP_ROM_NONE } },
+        { MP_QSTR_trigger, MP_ARG_INT, { .u_int = PAPP_IO_IRQ_BOTH } },
+        { MP_QSTR_hard, MP_ARG_BOOL, { .u_bool = false } },
+    };
+    pin_obj_t *p = MP_OBJ_TO_PTR(args[0]);
+    mp_arg_val_t a[MP_ARRAY_SIZE(allowed)];
+    mp_arg_parse_all(n_args - 1, args + 1, kw, MP_ARRAY_SIZE(allowed), allowed, a);
+    int g = p->gpio & 63;
+    bool was = MP_STATE_PORT(dm_irq_handler)[g] != MP_OBJ_NULL;
+    if (a[ARG_handler].u_obj == mp_const_none || a[ARG_trigger].u_int == 0) {
+        dm_io2()->irq(p->gpio, PAPP_IO_IRQ_OFF);
+        MP_STATE_PORT(dm_irq_handler)[g] = MP_OBJ_NULL;
+        MP_STATE_PORT(dm_irq_pin)[g] = MP_OBJ_NULL;
+        if (was) s_irq_count--;
+        return mp_const_none;
+    }
+    if (!mp_obj_is_callable(a[ARG_handler].u_obj)) mp_raise_TypeError(MP_ERROR_TEXT("handler must be a function"));
+    check(dm_io2()->irq(p->gpio, (int)(a[ARG_trigger].u_int & 3)), p->gpio);
+    MP_STATE_PORT(dm_irq_handler)[g] = a[ARG_handler].u_obj;
+    MP_STATE_PORT(dm_irq_pin)[g] = MP_OBJ_FROM_PTR(p);
+    if (!was) s_irq_count++;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(pin_irq_obj, 1, pin_irq);
+
 static const mp_rom_map_elem_t pin_locals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_irq), MP_ROM_PTR(&pin_irq_obj) },
+    { MP_ROM_QSTR(MP_QSTR_IRQ_RISING), MP_ROM_INT(PAPP_IO_IRQ_RISING) },
+    { MP_ROM_QSTR(MP_QSTR_IRQ_FALLING), MP_ROM_INT(PAPP_IO_IRQ_FALLING) },
     { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&pin_init_obj) },
     { MP_ROM_QSTR(MP_QSTR_value), MP_ROM_PTR(&pin_value_obj) },
     { MP_ROM_QSTR(MP_QSTR_on), MP_ROM_PTR(&pin_on_obj) },
@@ -701,6 +756,177 @@ static MP_DEFINE_CONST_DICT(rtc_locals, rtc_locals_table);
 MP_DEFINE_CONST_OBJ_TYPE(dm_rtc_type, MP_QSTR_RTC, MP_TYPE_FLAG_NONE,
     make_new, rtc_make_new, locals_dict, &rtc_locals);
 
+/* ══ Timer (software: checked while code runs and while it waits) ═════════ */
+enum { TIMER_ONE_SHOT = 0, TIMER_PERIODIC = 1 };
+
+typedef struct {
+    mp_obj_base_t base;
+    int id, slot;                                   /* slot in dm_timer[], -1 = stopped */
+    int mode;
+    uint64_t period_us, next_us;
+    mp_obj_t callback;
+} timer_obj_t;
+
+const mp_obj_type_t dm_timer_type;
+
+static void timer_stop(timer_obj_t *t)
+{
+    if (t->slot < 0) return;
+    MP_STATE_PORT(dm_timer)[t->slot] = MP_OBJ_NULL;
+    t->slot = -1;
+    s_timer_count--;
+}
+
+static mp_obj_t timer_init_helper(timer_obj_t *t, size_t n_args, const mp_obj_t *args, mp_map_t *kw)
+{
+    enum { ARG_mode, ARG_callback, ARG_period, ARG_tick_hz, ARG_freq };
+    static const mp_arg_t allowed[] = {
+        { MP_QSTR_mode, MP_ARG_KW_ONLY | MP_ARG_INT, { .u_int = TIMER_PERIODIC } },
+        { MP_QSTR_callback, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_rom_obj = MP_ROM_NONE } },
+        { MP_QSTR_period, MP_ARG_KW_ONLY | MP_ARG_INT, { .u_int = -1 } },
+        { MP_QSTR_tick_hz, MP_ARG_KW_ONLY | MP_ARG_INT, { .u_int = 1000 } },
+        { MP_QSTR_freq, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_rom_obj = MP_ROM_NONE } },
+    };
+    mp_arg_val_t a[MP_ARRAY_SIZE(allowed)];
+    mp_arg_parse_all(n_args, args, kw, MP_ARRAY_SIZE(allowed), allowed, a);
+    timer_stop(t);
+    uint64_t us;
+    if (a[ARG_freq].u_obj != mp_const_none) {
+        mp_float_t f = mp_obj_get_float(a[ARG_freq].u_obj);
+        if (f <= 0) mp_raise_ValueError(MP_ERROR_TEXT("freq must be > 0"));
+        us = (uint64_t)(1000000.0f / f);
+    } else if (a[ARG_period].u_int >= 0) {
+        mp_int_t hz = a[ARG_tick_hz].u_int > 0 ? a[ARG_tick_hz].u_int : 1000;
+        us = (uint64_t)a[ARG_period].u_int * 1000000u / (uint64_t)hz;
+    } else {
+        mp_raise_ValueError(MP_ERROR_TEXT("give period=ms or freq=Hz"));
+    }
+    if (us < 1000) us = 1000;                       /* 1 ms at least (1000 Hz) */
+    t->mode = (int)a[ARG_mode].u_int;
+    t->period_us = us;
+    t->callback = a[ARG_callback].u_obj;
+    if (t->callback == mp_const_none) return mp_const_none;
+    int slot = -1;
+    for (int i = 0; i < DM_NTIMER; i++) if (MP_STATE_PORT(dm_timer)[i] == MP_OBJ_NULL) { slot = i; break; }
+    if (slot < 0) mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("8 timers run already"));
+    t->next_us = (uint64_t)papp_time_us() + us;
+    t->slot = slot;
+    MP_STATE_PORT(dm_timer)[slot] = MP_OBJ_FROM_PTR(t);
+    s_timer_count++;
+    return mp_const_none;
+}
+
+static mp_obj_t timer_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args)
+{
+    mp_arg_check_num(n_args, n_kw, 0, 1, true);
+    timer_obj_t *t = mp_obj_malloc(timer_obj_t, type);
+    t->id = n_args ? mp_obj_get_int(args[0]) : -1;
+    t->slot = -1;
+    t->callback = mp_const_none;
+    if (n_kw) {
+        mp_map_t kw;
+        mp_map_init_fixed_table(&kw, n_kw, args + n_args);
+        timer_init_helper(t, 0, NULL, &kw);
+    }
+    return MP_OBJ_FROM_PTR(t);
+}
+
+static mp_obj_t timer_init(size_t n_args, const mp_obj_t *args, mp_map_t *kw)
+{
+    return timer_init_helper(MP_OBJ_TO_PTR(args[0]), n_args - 1, args + 1, kw);
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(timer_init_obj, 1, timer_init);
+
+static mp_obj_t timer_deinit(mp_obj_t self) { timer_stop(MP_OBJ_TO_PTR(self)); return mp_const_none; }
+static MP_DEFINE_CONST_FUN_OBJ_1(timer_deinit_obj, timer_deinit);
+
+static void timer_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind)
+{
+    (void)kind;
+    timer_obj_t *t = MP_OBJ_TO_PTR(self_in);
+    mp_printf(print, "Timer(%d, period=%u ms, %s)", t->id, (unsigned)(t->period_us / 1000),
+              t->slot < 0 ? "stopped" : t->mode == TIMER_PERIODIC ? "PERIODIC" : "ONE_SHOT");
+}
+
+static const mp_rom_map_elem_t timer_locals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&timer_init_obj) },
+    { MP_ROM_QSTR(MP_QSTR_deinit), MP_ROM_PTR(&timer_deinit_obj) },
+    { MP_ROM_QSTR(MP_QSTR_ONE_SHOT), MP_ROM_INT(TIMER_ONE_SHOT) },
+    { MP_ROM_QSTR(MP_QSTR_PERIODIC), MP_ROM_INT(TIMER_PERIODIC) },
+};
+static MP_DEFINE_CONST_DICT(timer_locals, timer_locals_table);
+
+MP_DEFINE_CONST_OBJ_TYPE(dm_timer_type, MP_QSTR_Timer, MP_TYPE_FLAG_NONE,
+    make_new, timer_make_new, print, timer_print, locals_dict, &timer_locals);
+
+/* Called from the VM hook and while waiting: pending pin interrupts and due timers
+ * become scheduled callbacks (they run between bytecodes, like soft IRQs on a board). */
+void dm_hw_poll(void)
+{
+    if (s_irq_count > 0) {
+        const papp_if_io_t *p = papp_io();
+        uint64_t m = p && p->hdr.version >= 2 ? p->irq_take() : 0;
+        while (m) {
+            int g = __builtin_ctzll(m);
+            m &= m - 1;
+            mp_obj_t h = MP_STATE_PORT(dm_irq_handler)[g];
+            if (h != MP_OBJ_NULL) mp_sched_schedule(h, MP_STATE_PORT(dm_irq_pin)[g]);
+        }
+    }
+    if (s_timer_count > 0) {
+        uint64_t now = (uint64_t)papp_time_us();
+        for (int i = 0; i < DM_NTIMER; i++) {
+            mp_obj_t o = MP_STATE_PORT(dm_timer)[i];
+            if (o == MP_OBJ_NULL) continue;
+            timer_obj_t *t = MP_OBJ_TO_PTR(o);
+            if (now < t->next_us) continue;
+            mp_obj_t cb = t->callback;
+            if (t->mode == TIMER_PERIODIC) {
+                t->next_us += t->period_us;
+                if (t->next_us <= now) t->next_us = now + t->period_us;   /* fell behind: no burst */
+            } else {
+                timer_stop(t);
+            }
+            mp_sched_schedule(cb, o);
+        }
+    }
+}
+
+/* ══ bitstream (NeoPixel) and DHT ══════════════════════════════════════════ */
+
+/* machine.bitstream(pin, 0, (high0, low0, high1, low1) ns, buf): sent on the launcher's RMT */
+static mp_obj_t machine_bitstream(size_t n_args, const mp_obj_t *args)
+{
+    (void)n_args;
+    int gpio = dm_pin_gpio(args[0]);
+    if (mp_obj_get_int(args[1]) != 0) mp_raise_ValueError(MP_ERROR_TEXT("encoding must be 0"));
+    size_t n;
+    mp_obj_t *tm;
+    mp_obj_get_array(args[2], &n, &tm);
+    if (n != 4) mp_raise_ValueError(MP_ERROR_TEXT("timing: (high0, low0, high1, low1) in ns"));
+    uint32_t ns[4];
+    for (int i = 0; i < 4; i++) ns[i] = (uint32_t)mp_obj_get_int(tm[i]);
+    mp_buffer_info_t b;
+    mp_get_buffer_raise(args[3], &b, MP_BUFFER_READ);
+    check(dm_io2()->bitstream(gpio, ns, b.buf, b.len), gpio);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(machine_bitstream_obj, 4, 4, machine_bitstream);
+
+/* machine.dht_readinto(pin, buf): the 5 bytes of a DHT11 / DHT22 (dht.py checks the sum) */
+static mp_obj_t machine_dht_readinto(mp_obj_t pin_in, mp_obj_t buf_in)
+{
+    int gpio = dm_pin_gpio(pin_in);
+    mp_buffer_info_t b;
+    mp_get_buffer_raise(buf_in, &b, MP_BUFFER_WRITE);
+    if (b.len < 5) mp_raise_ValueError(MP_ERROR_TEXT("buffer too small"));
+    int r = dm_io2()->dht_read(gpio, b.buf);
+    if (r == PAPP_E_IO) mp_raise_OSError(MP_ETIMEDOUT);
+    check(r, gpio);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(machine_dht_readinto_obj, machine_dht_readinto);
+
 /* ══ module functions ══════════════════════════════════════════════════════ */
 static mp_obj_t machine_time_pulse_us(size_t n_args, const mp_obj_t *args)
 {
@@ -759,6 +985,9 @@ static const mp_rom_map_elem_t machine_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_SoftSPI), MP_ROM_PTR(&dm_spi_type) },
     { MP_ROM_QSTR(MP_QSTR_UART), MP_ROM_PTR(&dm_uart_type) },
     { MP_ROM_QSTR(MP_QSTR_RTC), MP_ROM_PTR(&dm_rtc_type) },
+    { MP_ROM_QSTR(MP_QSTR_Timer), MP_ROM_PTR(&dm_timer_type) },
+    { MP_ROM_QSTR(MP_QSTR_bitstream), MP_ROM_PTR(&machine_bitstream_obj) },
+    { MP_ROM_QSTR(MP_QSTR_dht_readinto), MP_ROM_PTR(&machine_dht_readinto_obj) },
     { MP_ROM_QSTR(MP_QSTR_time_pulse_us), MP_ROM_PTR(&machine_time_pulse_us_obj) },
     { MP_ROM_QSTR(MP_QSTR_freq), MP_ROM_PTR(&machine_freq_obj) },
     { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&machine_reset_obj) },

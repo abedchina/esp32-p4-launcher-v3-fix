@@ -887,7 +887,7 @@ typedef struct {
  * channel, PAPP_E_IO driver error, PAPP_E_UNSUPPORTED no header on this board. */
 
 #define PAPP_IF_IO        PAPP_FOURCC('I', 'O', ' ', ' ')
-#define PAPP_IF_IO_VER    1
+#define PAPP_IF_IO_VER    2                 /* v2 (launcher 0.35): irq, bitstream, 1-Wire, DHT */
 
 #define PAPP_IO_CAP_DIGITAL  (1u << 0)
 #define PAPP_IO_CAP_ADC      (1u << 1)
@@ -905,6 +905,11 @@ enum {                                      /* mode() */
 enum {                                      /* papp_io_pin_t.use */
     PAPP_IO_USE_FREE = 0, PAPP_IO_USE_INPUT, PAPP_IO_USE_OUTPUT, PAPP_IO_USE_PWM,
     PAPP_IO_USE_ADC, PAPP_IO_USE_UART, PAPP_IO_USE_SPI,
+    PAPP_IO_USE_RMT,                        /* v2: bitstream() output */
+};
+
+enum {                                      /* irq() triggers (v2) */
+    PAPP_IO_IRQ_OFF = 0, PAPP_IO_IRQ_RISING = 1, PAPP_IO_IRQ_FALLING = 2, PAPP_IO_IRQ_BOTH = 3,
 };
 
 typedef struct {
@@ -938,6 +943,16 @@ typedef struct {
     int     (*spi_transfer)(int dev, const void *tx, void *rx, size_t len);  /* full duplex, max 4096 */
     void    (*spi_close)(void);
     void    (*all_off)(void);                            /* emergency stop: release everything */
+    /* v2 (launcher 0.35) */
+    int      (*irq)(int gpio, int trigger);              /* PAPP_IO_IRQ_* edge interrupt on an input pin */
+    uint64_t (*irq_take)(void);                          /* bit n = GPIO n fired since the last call (cleared) */
+    int      (*bitstream)(int gpio, const uint32_t ns[4], const void *buf, size_t len);
+                                                         /* RMT, MSB first: bit 0 = ns[0] high + ns[1] low,
+                                                            bit 1 = ns[2] high + ns[3] low; waits until sent */
+    int      (*ow_reset)(int gpio);                      /* 1-Wire reset: 1 = a device answered, 0 = none */
+    int      (*ow_bit)(int gpio, int bit);               /* 1-Wire bit slot (1 = read slot) -> the bit read */
+    int      (*ow_byte)(int gpio, int byte);             /* 8 slots, LSB first (0xFF = read) -> the byte read */
+    int      (*dht_read)(int gpio, uint8_t out[5]);      /* DHT11/DHT22 frame, checksum unchecked; PAPP_E_IO = no answer */
 } papp_if_io_t;
 
 /* ── TTY interface ──────────────────────────────────────────────────────── */

@@ -9,6 +9,10 @@
  *
  * PWM uses LEDC timers 1..3 and channels 1..7 (timer 0 / channel 0 drive the backlight
  * on some boards). UART 1 and 2 are free (the console is UART 0). SPI is SPI2_HOST.
+ *
+ * v2 (0.35): edge interrupts (the ISR only sets a pending bit, the app polls irq_take),
+ * bitstream() on one RMT TX channel (NeoPixel / WS2812), 1-Wire and DHT bit-banged
+ * with the core's interrupts off for each time slot (as MicroPython does on an ESP32).
  */
 #include <string.h>
 #include "lx_services.h"
@@ -23,6 +27,8 @@
 #include "driver/uart.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
+#include "driver/rmt_tx.h"
+#include "esp_attr.h"
 
 static const char *TAG = "lx_io";
 
@@ -39,6 +45,7 @@ static const char *TAG = "lx_io";
 typedef struct {
     uint8_t gpio, caps, use, level;
     int8_t  pwm_ch;                         /* LEDC channel index 0..6, -1 none */
+    uint8_t od_bus;                         /* set up as an open-drain 1-Wire / DHT line */
 } pin_t;
 
 static SemaphoreHandle_t s_lock;
@@ -59,6 +66,24 @@ static bool s_spi_bus;
 static int8_t s_spi_pins[3];
 static spi_device_handle_t s_spi_dev[SPI_MAXDEV];
 static int8_t s_spi_cs[SPI_MAXDEV];
+
+/* v2 */
+static portMUX_TYPE s_irq_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t s_irq_pend[2];     /* GPIO 0..31, 32..63 */
+static uint64_t s_irq_on;
+static uint8_t s_irq_type[64];              /* gpio_int_type_t of each enabled pin */
+static bool s_isr_service;
+
+#define RMT_HZ  40000000                    /* 25 ns resolution */
+static rmt_channel_handle_t s_rmt;
+static rmt_encoder_handle_t s_rmt_enc;
+static int s_rmt_gpio = -1;
+static uint32_t s_rmt_ns[4];
+
+static portMUX_TYPE s_slot_mux = portMUX_INITIALIZER_UNLOCKED;   /* 1-Wire / DHT time slots */
+
+static void rmt_close(void);
+static void irq_off(int gpio);
 
 /* ── helpers ────────────────────────────────────────────────────────────── */
 
@@ -120,9 +145,12 @@ static void pwm_detach(pin_t *p)
 static void pin_free(pin_t *p)
 {
     pwm_detach(p);
+    if (p->gpio == s_rmt_gpio) rmt_close();
+    irq_off(p->gpio);
     pin_float(p->gpio);
     p->use = PAPP_IO_USE_FREE;
     p->level = 0;
+    p->od_bus = 0;
 }
 
 /* A pin that UART / SPI hold can't be taken for anything else until they close. */
@@ -174,18 +202,25 @@ static int io_mode(int gpio, int mode)
     bool to_out = mode == PAPP_IO_OUTPUT || mode == PAPP_IO_OUTPUT_OPEN_DRAIN;
     bool was_out = p->use == PAPP_IO_USE_OUTPUT;
     pwm_detach(p);
+    if (gpio == s_rmt_gpio) { rmt_close(); was_out = false; }
+    p->od_bus = 0;
     if (!(to_out && was_out)) gpio_reset_pin(gpio);       /* PIN_FUNC_GPIO again (after ADC / PWM) */
     if (to_out && !was_out) { gpio_set_level(gpio, 0); p->level = 0; }   /* start low */
     gpio_config_t c = { .pin_bit_mask = 1ULL << gpio };
     switch (mode) {
     case PAPP_IO_OUTPUT:            c.mode = GPIO_MODE_INPUT_OUTPUT; break;     /* read() sees the level */
-    case PAPP_IO_OUTPUT_OPEN_DRAIN: c.mode = GPIO_MODE_INPUT_OUTPUT_OD; break;
+    case PAPP_IO_OUTPUT_OPEN_DRAIN:                     /* weak pull-up: released reads 1 without a resistor */
+        c.mode = GPIO_MODE_INPUT_OUTPUT_OD; c.pull_up_en = GPIO_PULLUP_ENABLE; break;
     case PAPP_IO_INPUT_PULLUP:      c.mode = GPIO_MODE_INPUT; c.pull_up_en = GPIO_PULLUP_ENABLE; break;
     case PAPP_IO_INPUT_PULLDOWN:    c.mode = GPIO_MODE_INPUT; c.pull_down_en = GPIO_PULLDOWN_ENABLE; break;
     default:                        c.mode = GPIO_MODE_INPUT; break;
     }
     if (gpio_config(&c) != ESP_OK) { r = PAPP_E_IO; goto out; }
     if (to_out) gpio_set_level(gpio, p->level);
+    if (s_irq_on & (1ULL << gpio)) {                     /* gpio_config() turned the interrupt off */
+        gpio_set_intr_type(gpio, (gpio_int_type_t)s_irq_type[gpio]);
+        gpio_intr_enable(gpio);
+    }
     p->use = to_out ? PAPP_IO_USE_OUTPUT : PAPP_IO_USE_INPUT;
 out:
     unlock();
@@ -363,6 +398,259 @@ out:
 static void io_delay_us(uint32_t us)
 {
     esp_rom_delay_us(us > 10000 ? 10000 : us);
+}
+
+/* ── v2: edge interrupts ────────────────────────────────────────────────── */
+
+static void IRAM_ATTR irq_isr(void *arg)
+{
+    uint32_t g = (uint32_t)(uintptr_t)arg;
+    portENTER_CRITICAL_ISR(&s_irq_mux);
+    s_irq_pend[g >> 5] |= 1u << (g & 31);
+    portEXIT_CRITICAL_ISR(&s_irq_mux);
+}
+
+static void irq_off(int gpio)
+{
+    if (!(s_irq_on & (1ULL << gpio))) return;
+    gpio_intr_disable(gpio);
+    gpio_set_intr_type(gpio, GPIO_INTR_DISABLE);
+    gpio_isr_handler_remove(gpio);
+    s_irq_on &= ~(1ULL << gpio);
+    portENTER_CRITICAL(&s_irq_mux);
+    s_irq_pend[gpio >> 5] &= ~(1u << (gpio & 31));
+    portEXIT_CRITICAL(&s_irq_mux);
+}
+
+static int io_irq(int gpio, int trigger)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0;
+    pin_t *p = find(gpio);
+    if (!p || busy(p) || trigger < PAPP_IO_IRQ_OFF || trigger > PAPP_IO_IRQ_BOTH) { r = PAPP_E_ARG; goto out; }
+    irq_off(gpio);
+    if (trigger == PAPP_IO_IRQ_OFF) goto out;
+    if (p->use != PAPP_IO_USE_INPUT && p->use != PAPP_IO_USE_OUTPUT) {   /* irq on a fresh pin: an input */
+        r = io_mode(gpio, PAPP_IO_INPUT);
+        if (r < 0) goto out;
+    }
+    if (!s_isr_service) {
+        esp_err_t e = gpio_install_isr_service(0);
+        if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) { r = PAPP_E_IO; goto out; }   /* already there: fine */
+        s_isr_service = true;
+    }
+    gpio_int_type_t t = trigger == PAPP_IO_IRQ_RISING ? GPIO_INTR_POSEDGE
+                      : trigger == PAPP_IO_IRQ_FALLING ? GPIO_INTR_NEGEDGE : GPIO_INTR_ANYEDGE;
+    s_irq_type[gpio] = (uint8_t)t;
+    gpio_set_intr_type(gpio, t);
+    if (gpio_isr_handler_add(gpio, irq_isr, (void *)(uintptr_t)gpio) != ESP_OK) { r = PAPP_E_IO; goto out; }
+    s_irq_on |= 1ULL << gpio;
+    gpio_intr_enable(gpio);
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static uint64_t io_irq_take(void)
+{
+    portENTER_CRITICAL(&s_irq_mux);
+    uint64_t v = ((uint64_t)s_irq_pend[1] << 32) | s_irq_pend[0];
+    s_irq_pend[0] = s_irq_pend[1] = 0;
+    portEXIT_CRITICAL(&s_irq_mux);
+    return v;
+}
+
+/* ── v2: bitstream (RMT) ────────────────────────────────────────────────── */
+
+static void rmt_close(void)
+{
+    if (s_rmt) {
+        rmt_tx_wait_all_done(s_rmt, 100);
+        rmt_disable(s_rmt);
+        rmt_del_channel(s_rmt);
+        s_rmt = NULL;
+    }
+    if (s_rmt_enc) { rmt_del_encoder(s_rmt_enc); s_rmt_enc = NULL; }
+    s_rmt_gpio = -1;
+}
+
+static uint16_t ns_ticks(uint32_t ns)
+{
+    uint32_t t = (uint32_t)(((uint64_t)ns * (RMT_HZ / 1000000) + 500) / 1000);
+    return (uint16_t)(t < 1 ? 1 : t > 32767 ? 32767 : t);
+}
+
+static int io_bitstream(int gpio, const uint32_t ns[4], const void *buf, size_t len)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0;
+    pin_t *p = find(gpio);
+    if (!p || busy(p) || !ns || (len && !buf)) { r = PAPP_E_ARG; goto out; }
+    hold_pad();
+    if (s_rmt_gpio != gpio) {
+        rmt_close();
+        pwm_detach(p);
+        irq_off(gpio);
+        gpio_reset_pin(gpio);
+        rmt_tx_channel_config_t cc = { .gpio_num = gpio, .clk_src = RMT_CLK_SRC_DEFAULT,
+                                       .resolution_hz = RMT_HZ, .mem_block_symbols = 48,
+                                       .trans_queue_depth = 1 };
+        if (rmt_new_tx_channel(&cc, &s_rmt) != ESP_OK) { s_rmt = NULL; r = PAPP_E_LIMIT; goto out; }
+        if (rmt_enable(s_rmt) != ESP_OK) { rmt_close(); r = PAPP_E_IO; goto out; }
+        s_rmt_gpio = gpio;
+        p->use = PAPP_IO_USE_RMT;
+        p->od_bus = 0;
+    }
+    if (!s_rmt_enc || memcmp(s_rmt_ns, ns, sizeof s_rmt_ns)) {
+        if (s_rmt_enc) { rmt_del_encoder(s_rmt_enc); s_rmt_enc = NULL; }
+        rmt_bytes_encoder_config_t ec = {
+            .bit0 = { .level0 = 1, .duration0 = ns_ticks(ns[0]), .level1 = 0, .duration1 = ns_ticks(ns[1]) },
+            .bit1 = { .level0 = 1, .duration0 = ns_ticks(ns[2]), .level1 = 0, .duration1 = ns_ticks(ns[3]) },
+            .flags.msb_first = 1,
+        };
+        if (rmt_new_bytes_encoder(&ec, &s_rmt_enc) != ESP_OK) { s_rmt_enc = NULL; r = PAPP_E_IO; goto out; }
+        memcpy(s_rmt_ns, ns, sizeof s_rmt_ns);
+    }
+    if (len) {
+        rmt_transmit_config_t tc = { .loop_count = 0 };
+        uint32_t bit_ns = (ns[0] + ns[1] > ns[2] + ns[3] ? ns[0] + ns[1] : ns[2] + ns[3]);
+        uint32_t tmo = (uint32_t)((uint64_t)len * 8 * bit_ns / 1000000) + 100;      /* ms */
+        if (rmt_transmit(s_rmt, s_rmt_enc, buf, len, &tc) != ESP_OK ||
+            rmt_tx_wait_all_done(s_rmt, (int)tmo) != ESP_OK) r = PAPP_E_IO;
+    }
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+/* ── v2: 1-Wire and DHT (open-drain line, pull-up on) ───────────────────── */
+
+static int od_line(int gpio)
+{
+    pin_t *p = find(gpio);
+    if (!p || busy(p)) return PAPP_E_ARG;
+    if (p->od_bus) return 0;
+    int r = io_mode(gpio, PAPP_IO_OUTPUT_OPEN_DRAIN);
+    if (r < 0) return r;
+    gpio_pullup_en(gpio);                   /* the internal one helps; 4.7 k outside is still best */
+    gpio_set_level(gpio, 1);                /* released */
+    p->level = 1;
+    p->od_bus = 1;
+    return 0;
+}
+
+static int io_ow_reset(int gpio)
+{
+    SVC_ENTER();
+    lock();
+    int r = od_line(gpio);
+    if (r == 0) {
+        gpio_set_level(gpio, 0);
+        esp_rom_delay_us(480);
+        portENTER_CRITICAL(&s_slot_mux);
+        gpio_set_level(gpio, 1);
+        esp_rom_delay_us(70);
+        r = gpio_get_level(gpio) == 0;      /* a device pulls the line low: presence */
+        portEXIT_CRITICAL(&s_slot_mux);
+        esp_rom_delay_us(410);
+    }
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int ow_slot(int gpio, int bit)
+{
+    int r = 0;
+    portENTER_CRITICAL(&s_slot_mux);
+    gpio_set_level(gpio, 0);
+    if (bit) {                              /* write 1 = read slot */
+        esp_rom_delay_us(3);
+        gpio_set_level(gpio, 1);
+        esp_rom_delay_us(10);
+        r = gpio_get_level(gpio);
+        portEXIT_CRITICAL(&s_slot_mux);
+        esp_rom_delay_us(53);
+    } else {
+        esp_rom_delay_us(60);
+        gpio_set_level(gpio, 1);
+        portEXIT_CRITICAL(&s_slot_mux);
+        esp_rom_delay_us(10);
+    }
+    return r;
+}
+
+static int io_ow_bit(int gpio, int bit)
+{
+    SVC_ENTER();
+    lock();
+    int r = od_line(gpio);
+    if (r == 0) r = ow_slot(gpio, bit ? 1 : 0);
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_ow_byte(int gpio, int byte)
+{
+    SVC_ENTER();
+    lock();
+    int r = od_line(gpio);
+    if (r == 0) {
+        for (int i = 0; i < 8; i++)
+            r |= ow_slot(gpio, (byte >> i) & 1) << i;
+    }
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+/* wait for `level`, then time it (us); -1 when either takes longer than tmo_us */
+static int pulse_us(int gpio, int level, int tmo_us)
+{
+    int64_t t = esp_timer_get_time();
+    while (gpio_get_level(gpio) != level)
+        if (esp_timer_get_time() - t > tmo_us) return -1;
+    t = esp_timer_get_time();
+    while (gpio_get_level(gpio) == level)
+        if (esp_timer_get_time() - t > tmo_us) return -1;
+    return (int)(esp_timer_get_time() - t);
+}
+
+static int io_dht_read(int gpio, uint8_t out[5])
+{
+    SVC_ENTER();
+    lock();
+    int r = out ? od_line(gpio) : PAPP_E_ARG;
+    if (r < 0) goto done;
+    memset(out, 0, 5);
+    gpio_set_level(gpio, 1);
+    vTaskDelay(pdMS_TO_TICKS(250));
+    gpio_set_level(gpio, 0);                /* start: >= 18 ms low (DHT11; DHT22 needs 1 ms) */
+    vTaskDelay(pdMS_TO_TICKS(20));
+    portENTER_CRITICAL(&s_slot_mux);
+    gpio_set_level(gpio, 1);
+    esp_rom_delay_us(10);
+    int64_t t = esp_timer_get_time();
+    while (gpio_get_level(gpio) != 0)       /* the sensor answers low ~80 us, then high ~80 us */
+        if (esp_timer_get_time() - t > 100) { r = PAPP_E_IO; goto crit_out; }
+    if (pulse_us(gpio, 1, 150) < 0) { r = PAPP_E_IO; goto crit_out; }
+    for (int i = 0; i < 40; i++) {          /* each bit: 50 us low, then 26 us (0) or 70 us (1) high */
+        int us = pulse_us(gpio, 1, 100);
+        if (us < 0) { r = PAPP_E_IO; goto crit_out; }
+        out[i / 8] = (uint8_t)((out[i / 8] << 1) | (us > 48));
+    }
+    r = 0;
+crit_out:
+    portEXIT_CRITICAL(&s_slot_mux);
+done:
+    unlock();
+    SVC_LEAVE();
+    return r;
 }
 
 /* ── I2C (the board's header bus) ───────────────────────────────────────── */
@@ -602,7 +890,10 @@ static void release_all(void)
         if (s_i2c[i].dev) { i2c_master_bus_rm_device(s_i2c[i].dev); s_i2c[i].dev = NULL; }
     int n = 0;
     for (int i = 0; i < s_npin; i++)
-        if (s_pin[i].use != PAPP_IO_USE_FREE) { pin_free(&s_pin[i]); n++; }
+        if (s_pin[i].use != PAPP_IO_USE_FREE || s_pin[i].od_bus) { pin_free(&s_pin[i]); n++; }
+    rmt_close();
+    for (int g = 0; g < 64; g++) irq_off(g);
+    s_irq_pend[0] = s_irq_pend[1] = 0;
     memset(s_tmr, 0, sizeof s_tmr);
     memset(s_ch_used, 0, sizeof s_ch_used);
     if (s_held) { bsp_buttons_hold(false); s_held = false; }
@@ -646,4 +937,11 @@ const papp_if_io_t lx_if_io = {
     .spi_transfer = io_spi_transfer,
     .spi_close = io_spi_close,
     .all_off = io_all_off,
+    .irq = io_irq,
+    .irq_take = io_irq_take,
+    .bitstream = io_bitstream,
+    .ow_reset = io_ow_reset,
+    .ow_bit = io_ow_bit,
+    .ow_byte = io_ow_byte,
+    .dht_read = io_dht_read,
 };

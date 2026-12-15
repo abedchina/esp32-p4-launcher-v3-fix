@@ -72,13 +72,23 @@
 #define MICROPY_PY_OPENAMP                  (0)
 #define MICROPY_PY_SYS_SETTRACE             (0)
 #define MICROPY_PERSISTENT_CODE_LOAD        (1)
-#define MICROPY_MODULE_FROZEN_MPY           (0)
-#define MICROPY_MODULE_FROZEN_STR           (0)
+#define MICROPY_MODULE_FROZEN_MPY           (1)   /* none, but 1.24 only finds str modules when this is on */
+#define MICROPY_MODULE_FROZEN_STR           (1)   /* lib/*.py (neopixel, dht, onewire, ds18x20) in the app */
+
+/* Pin.irq / Timer: the launcher only marks what fired; these hooks turn it into
+ * scheduled callbacks, while code runs (every 64 bytecodes) and while it waits */
+void dm_hw_poll(void);
+#define MICROPY_VM_HOOK_COUNT               (64)
+#define MICROPY_VM_HOOK_INIT                static unsigned int vm_hook_divisor = MICROPY_VM_HOOK_COUNT;
+#define MICROPY_VM_HOOK_POLL                if (--vm_hook_divisor == 0) { vm_hook_divisor = MICROPY_VM_HOOK_COUNT; dm_hw_poll(); }
+#define MICROPY_VM_HOOK_LOOP                MICROPY_VM_HOOK_POLL
+#define MICROPY_VM_HOOK_RETURN              MICROPY_VM_HOOK_POLL
 
 /* while Python waits (sleep, input), keep the scheduler and Ctrl+C alive */
 #define MICROPY_EVENT_POLL_HOOK \
     do { \
         extern void mp_handle_pending(bool); \
+        dm_hw_poll(); \
         mp_handle_pending(true); \
         mp_port_idle(); \
     } while (0);
