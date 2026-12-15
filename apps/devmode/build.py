@@ -32,14 +32,15 @@ PY = sys.executable
 
 SOURCES = sorted(glob.glob(os.path.join(MP, "py", "*.c")))
 SOURCES += [os.path.join(MP, "extmod", f) for f in (
-    "modtime.c", "modbinascii.c", "modjson.c", "modre.c", "modrandom.c", "modheapq.c", "modplatform.c")
+    "modtime.c", "modbinascii.c", "modjson.c", "modre.c", "modrandom.c", "modheapq.c", "modplatform.c",
+    "modframebuf.c")
     if os.path.isfile(os.path.join(MP, "extmod", f))]
 SOURCES += [os.path.join(MP, "shared", "runtime", f) for f in (
     "pyexec.c", "interrupt_char.c", "stdout_helpers.c", "sys_stdio_mphal.c", "gchelper_generic.c")]
 SOURCES += [os.path.join(MP, "shared", "readline", "readline.c"),
             os.path.join(MP, "shared", "timeutils", "timeutils.c")]
 SOURCES += [os.path.join(HERE, "port", f) for f in ("mphal.c", "modos.c", "modmachine.c", "modp4.c", "modsound.c", "modzone.c",
-                                                    "modonewire.c")]
+                                                    "modonewire.c", "modhw3.c")]
 SOURCES += [os.path.join(HERE, "main.c")]
 
 

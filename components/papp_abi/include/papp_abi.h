@@ -887,7 +887,8 @@ typedef struct {
  * channel, PAPP_E_IO driver error, PAPP_E_UNSUPPORTED no header on this board. */
 
 #define PAPP_IF_IO        PAPP_FOURCC('I', 'O', ' ', ' ')
-#define PAPP_IF_IO_VER    2                 /* v2 (launcher 0.35): irq, bitstream, 1-Wire, DHT */
+#define PAPP_IF_IO_VER    3                 /* v2 (launcher 0.35): irq, bitstream, 1-Wire, DHT;
+                                               v3 (0.36): pulses out/in (IR), counters (PCNT), watchdog */
 
 #define PAPP_IO_CAP_DIGITAL  (1u << 0)
 #define PAPP_IO_CAP_ADC      (1u << 1)
@@ -905,7 +906,8 @@ enum {                                      /* mode() */
 enum {                                      /* papp_io_pin_t.use */
     PAPP_IO_USE_FREE = 0, PAPP_IO_USE_INPUT, PAPP_IO_USE_OUTPUT, PAPP_IO_USE_PWM,
     PAPP_IO_USE_ADC, PAPP_IO_USE_UART, PAPP_IO_USE_SPI,
-    PAPP_IO_USE_RMT,                        /* v2: bitstream() output */
+    PAPP_IO_USE_RMT,                        /* v2: bitstream() output; v3: pulses_out / pulses_in */
+    PAPP_IO_USE_COUNTER,                    /* v3: counter_open() input */
 };
 
 enum {                                      /* irq() triggers (v2) */
@@ -953,7 +955,30 @@ typedef struct {
     int      (*ow_bit)(int gpio, int bit);               /* 1-Wire bit slot (1 = read slot) -> the bit read */
     int      (*ow_byte)(int gpio, int byte);             /* 8 slots, LSB first (0xFF = read) -> the byte read */
     int      (*dht_read)(int gpio, uint8_t out[5]);      /* DHT11/DHT22 frame, checksum unchecked; PAPP_E_IO = no answer */
+    /* v3 (launcher 0.36) */
+    int      (*pulses_out)(int gpio, const uint16_t *us, size_t n, int first_level,
+                           uint32_t carrier_hz, int carrier_duty);
+                                                         /* RMT: n durations in us (1..32767), levels alternate from
+                                                            first_level; carrier_hz 0 = none (IR: 38000, duty 33 %);
+                                                            the line rests low; waits until sent */
+    int      (*pulses_in)(int gpio, uint16_t *us, size_t max, uint32_t idle_us, uint32_t timeout_ms,
+                          int *first_level);             /* RMT receive: waits up to timeout_ms for a signal, records
+                                                            until the line rests idle_us (max 30000) -> durations (us),
+                                                            0 = nothing came; *first_level = level of us[0] */
+    int      (*counter_open)(int pin_a, int pin_b, int mode, uint32_t filter_ns);
+                                                         /* PCNT: PAPP_IO_CNT_* -> handle 0..3 (pin_b -1 unless ENCODER) */
+    int      (*counter_read)(int h, int32_t *value);
+    int      (*counter_set)(int h, int32_t value);
+    void     (*counter_close)(int h);
+    int      (*wdt)(uint32_t timeout_ms);                /* start / change the watchdog (0 = off): the board restarts
+                                                            when wdt_feed() is not called in time; off at app exit */
+    void     (*wdt_feed)(void);
 } papp_if_io_t;
+
+enum {                                      /* counter_open() modes (v3) */
+    PAPP_IO_CNT_RISING = 0, PAPP_IO_CNT_FALLING = 1, PAPP_IO_CNT_BOTH = 2,
+    PAPP_IO_CNT_ENCODER = 3,                /* quadrature A/B, 4 counts per cycle */
+};
 
 /* ── TTY interface ──────────────────────────────────────────────────────── */
 /* The board's USB-C serial port (the COM port a PC sees) as a plain byte stream for an

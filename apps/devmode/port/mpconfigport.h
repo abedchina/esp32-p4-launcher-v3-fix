@@ -59,7 +59,7 @@
 #define MICROPY_PY_HASHLIB                  (0)
 #define MICROPY_PY_CRYPTOLIB                (0)
 #define MICROPY_PY_UCTYPES                  (0)
-#define MICROPY_PY_FRAMEBUF                 (0)
+#define MICROPY_PY_FRAMEBUF                 (1)   /* OLED / LCD drivers (ssd1306) draw with it */
 #define MICROPY_PY_ASYNCIO                  (0)
 #define MICROPY_PY_DEFLATE                  (0)
 #define MICROPY_PY_BTREE                    (0)
@@ -73,7 +73,7 @@
 #define MICROPY_PY_SYS_SETTRACE             (0)
 #define MICROPY_PERSISTENT_CODE_LOAD        (1)
 #define MICROPY_MODULE_FROZEN_MPY           (1)   /* none, but 1.24 only finds str modules when this is on */
-#define MICROPY_MODULE_FROZEN_STR           (1)   /* lib/*.py (neopixel, dht, onewire, ds18x20) in the app */
+#define MICROPY_MODULE_FROZEN_STR           (1)   /* the drivers in apps/devmode/lib, inside the app */
 
 /* Pin.irq / Timer: the launcher only marks what fired; these hooks turn it into
  * scheduled callbacks, while code runs (every 64 bytecodes) and while it waits */

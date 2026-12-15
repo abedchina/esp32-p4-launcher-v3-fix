@@ -46,9 +46,13 @@ MP_REGISTER_ROOT_POINTER(mp_obj_t dm_irq_pin[64]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t dm_timer[8]);
 static int s_irq_count, s_timer_count;
 
+void dm_hw3_reset(void);
+extern const mp_obj_type_t dm_counter_type, dm_encoder_type, dm_wdt_type;
+
 void dm_machine_reset(void)
 {
     if (papp_io()) papp_io()->all_off();
+    dm_hw3_reset();
     for (int i = 0; i < 64; i++) { MP_STATE_PORT(dm_irq_handler)[i] = MP_OBJ_NULL; MP_STATE_PORT(dm_irq_pin)[i] = MP_OBJ_NULL; }
     for (int i = 0; i < DM_NTIMER; i++) MP_STATE_PORT(dm_timer)[i] = MP_OBJ_NULL;
     s_irq_count = s_timer_count = 0;
@@ -406,6 +410,34 @@ static mp_obj_t i2c_writeto(size_t n_args, const mp_obj_t *args)
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(i2c_writeto_obj, 3, 4, i2c_writeto);
 
+/* writevto(addr, [buf, buf, ...]): the buffers go out as one write (ssd1306 and friends use it) */
+static mp_obj_t i2c_writevto(size_t n_args, const mp_obj_t *args)
+{
+    int addr = mp_obj_get_int(args[1]);
+    size_t n;
+    mp_obj_t *items;
+    mp_obj_get_array(args[2], &n, &items);
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+        mp_buffer_info_t b;
+        mp_get_buffer_raise(items[i], &b, MP_BUFFER_READ);
+        total += b.len;
+    }
+    uint8_t *tmp = m_new(uint8_t, total ? total : 1);
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        mp_buffer_info_t b;
+        mp_get_buffer_raise(items[i], &b, MP_BUFFER_READ);
+        memcpy(tmp + o, b.buf, b.len);
+        o += b.len;
+    }
+    int r = io()->i2c_write((uint8_t)addr, tmp, total);
+    m_del(uint8_t, tmp, total ? total : 1);
+    i2c_check(r, addr);
+    return MP_OBJ_NEW_SMALL_INT(total);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(i2c_writevto_obj, 3, 4, i2c_writevto);
+
 static mp_obj_t i2c_readfrom(size_t n_args, const mp_obj_t *args)
 {
     int addr = mp_obj_get_int(args[1]);
@@ -490,6 +522,7 @@ static MP_DEFINE_CONST_FUN_OBJ_KW(i2c_writeto_mem_obj, 4, i2c_writeto_mem);
 static const mp_rom_map_elem_t i2c_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_scan), MP_ROM_PTR(&i2c_scan_obj) },
     { MP_ROM_QSTR(MP_QSTR_writeto), MP_ROM_PTR(&i2c_writeto_obj) },
+    { MP_ROM_QSTR(MP_QSTR_writevto), MP_ROM_PTR(&i2c_writevto_obj) },
     { MP_ROM_QSTR(MP_QSTR_readfrom), MP_ROM_PTR(&i2c_readfrom_obj) },
     { MP_ROM_QSTR(MP_QSTR_readfrom_into), MP_ROM_PTR(&i2c_readfrom_into_obj) },
     { MP_ROM_QSTR(MP_QSTR_readfrom_mem), MP_ROM_PTR(&i2c_readfrom_mem_obj) },
@@ -986,6 +1019,9 @@ static const mp_rom_map_elem_t machine_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_UART), MP_ROM_PTR(&dm_uart_type) },
     { MP_ROM_QSTR(MP_QSTR_RTC), MP_ROM_PTR(&dm_rtc_type) },
     { MP_ROM_QSTR(MP_QSTR_Timer), MP_ROM_PTR(&dm_timer_type) },
+    { MP_ROM_QSTR(MP_QSTR_Counter), MP_ROM_PTR(&dm_counter_type) },
+    { MP_ROM_QSTR(MP_QSTR_Encoder), MP_ROM_PTR(&dm_encoder_type) },
+    { MP_ROM_QSTR(MP_QSTR_WDT), MP_ROM_PTR(&dm_wdt_type) },
     { MP_ROM_QSTR(MP_QSTR_bitstream), MP_ROM_PTR(&machine_bitstream_obj) },
     { MP_ROM_QSTR(MP_QSTR_dht_readinto), MP_ROM_PTR(&machine_dht_readinto_obj) },
     { MP_ROM_QSTR(MP_QSTR_time_pulse_us), MP_ROM_PTR(&machine_time_pulse_us_obj) },

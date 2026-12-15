@@ -28,7 +28,11 @@
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "driver/rmt_tx.h"
+#include "driver/rmt_rx.h"
+#include "driver/pulse_cnt.h"
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "esp_system.h"
 
 static const char *TAG = "lx_io";
 
@@ -39,6 +43,7 @@ static const char *TAG = "lx_io";
 #define I2C_MAXDEV  8
 #define I2C_HZ      100000
 #define I2C_TMO_MS  50
+#define I2C_TMO(n)  (I2C_TMO_MS + (int)((n) / 10))  /* 100 kHz ~ 11 bytes/ms: a 1 KB OLED frame needs ~95 ms */
 #define SPI_MAXDEV  4
 #define SPI_MAXLEN  4096
 
@@ -84,6 +89,8 @@ static portMUX_TYPE s_slot_mux = portMUX_INITIALIZER_UNLOCKED;   /* 1-Wire / DHT
 
 static void rmt_close(void);
 static void irq_off(int gpio);
+static bool v3_drop(int gpio);              /* pulses / counter on this pin closed -> true if it had one */
+static void v3_close_all(void);
 
 /* ── helpers ────────────────────────────────────────────────────────────── */
 
@@ -146,6 +153,7 @@ static void pin_free(pin_t *p)
 {
     pwm_detach(p);
     if (p->gpio == s_rmt_gpio) rmt_close();
+    v3_drop(p->gpio);
     irq_off(p->gpio);
     pin_float(p->gpio);
     p->use = PAPP_IO_USE_FREE;
@@ -203,6 +211,7 @@ static int io_mode(int gpio, int mode)
     bool was_out = p->use == PAPP_IO_USE_OUTPUT;
     pwm_detach(p);
     if (gpio == s_rmt_gpio) { rmt_close(); was_out = false; }
+    if (v3_drop(gpio)) was_out = false;
     p->od_bus = 0;
     if (!(to_out && was_out)) gpio_reset_pin(gpio);       /* PIN_FUNC_GPIO again (after ADC / PWM) */
     if (to_out && !was_out) { gpio_set_level(gpio, 0); p->level = 0; }   /* start low */
@@ -687,7 +696,7 @@ static int io_i2c_write(uint8_t addr, const void *buf, size_t len)
     SVC_ENTER();
     lock();
     i2c_master_dev_handle_t d = i2c_dev(addr);
-    int r = !d ? PAPP_E_ARG : i2c_master_transmit(d, buf, len, I2C_TMO_MS) == ESP_OK ? (int)len : PAPP_E_IO;
+    int r = !d ? PAPP_E_ARG : i2c_master_transmit(d, buf, len, I2C_TMO(len)) == ESP_OK ? (int)len : PAPP_E_IO;
     unlock();
     SVC_LEAVE();
     return r;
@@ -698,7 +707,7 @@ static int io_i2c_read(uint8_t addr, void *buf, size_t len)
     SVC_ENTER();
     lock();
     i2c_master_dev_handle_t d = i2c_dev(addr);
-    int r = !d ? PAPP_E_ARG : i2c_master_receive(d, buf, len, I2C_TMO_MS) == ESP_OK ? (int)len : PAPP_E_IO;
+    int r = !d ? PAPP_E_ARG : i2c_master_receive(d, buf, len, I2C_TMO(len)) == ESP_OK ? (int)len : PAPP_E_IO;
     unlock();
     SVC_LEAVE();
     return r;
@@ -710,7 +719,7 @@ static int io_i2c_write_read(uint8_t addr, const void *w, size_t wl, void *rd, s
     lock();
     i2c_master_dev_handle_t d = i2c_dev(addr);
     int r = !d ? PAPP_E_ARG
-               : i2c_master_transmit_receive(d, w, wl, rd, rl, I2C_TMO_MS) == ESP_OK ? (int)rl : PAPP_E_IO;
+               : i2c_master_transmit_receive(d, w, wl, rd, rl, I2C_TMO(wl + rl)) == ESP_OK ? (int)rl : PAPP_E_IO;
     unlock();
     SVC_LEAVE();
     return r;
@@ -878,6 +887,383 @@ static void io_spi_close(void)
     SVC_LEAVE();
 }
 
+/* ── v3: pulse trains out / in (RMT, 1 us): IR remotes, any pulse protocol ─ */
+
+#define PULSE_HZ    1000000
+#define PULSE_MAXN  1024                    /* durations per pulses_out() */
+#define PULSE_RXSYM 256                     /* symbols per pulses_in() (512 durations) */
+
+static rmt_channel_handle_t s_ptx;
+static rmt_encoder_handle_t s_ptx_enc;
+static int s_ptx_gpio = -1;
+static uint32_t s_ptx_carrier = UINT32_MAX; /* carrier set now (Hz << 8 | duty), MAX = unknown */
+
+static rmt_channel_handle_t s_prx;
+static int s_prx_gpio = -1;
+static SemaphoreHandle_t s_prx_done;
+static volatile size_t s_prx_n;
+static rmt_symbol_word_t *s_prx_buf;        /* internal RAM: the RX ISR fills it */
+
+static void ptx_close(void)
+{
+    if (s_ptx) {
+        rmt_tx_wait_all_done(s_ptx, 100);
+        rmt_disable(s_ptx);
+        rmt_del_channel(s_ptx);
+        s_ptx = NULL;
+    }
+    if (s_ptx_enc) { rmt_del_encoder(s_ptx_enc); s_ptx_enc = NULL; }
+    s_ptx_gpio = -1;
+    s_ptx_carrier = UINT32_MAX;
+}
+
+static void prx_close(void)
+{
+    if (s_prx) {
+        rmt_disable(s_prx);
+        rmt_del_channel(s_prx);
+        s_prx = NULL;
+    }
+    s_prx_gpio = -1;
+}
+
+static int io_pulses_out(int gpio, const uint16_t *us, size_t n, int first_level, uint32_t carrier_hz, int carrier_duty)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0;
+    rmt_symbol_word_t *sym = NULL;
+    pin_t *p = find(gpio);
+    if (!p || busy(p) || (n && !us) || n > PULSE_MAXN || carrier_hz > 1000000 ||
+        carrier_duty < 0 || carrier_duty > 100) { r = PAPP_E_ARG; goto out; }
+    hold_pad();
+    if (s_ptx_gpio != gpio) {
+        ptx_close();
+        if (gpio == s_rmt_gpio) rmt_close();
+        if (gpio == s_prx_gpio) prx_close();
+        pwm_detach(p);
+        irq_off(gpio);
+        gpio_reset_pin(gpio);
+        rmt_tx_channel_config_t cc = { .gpio_num = gpio, .clk_src = RMT_CLK_SRC_DEFAULT,
+                                       .resolution_hz = PULSE_HZ, .mem_block_symbols = 48,
+                                       .trans_queue_depth = 1 };
+        if (rmt_new_tx_channel(&cc, &s_ptx) != ESP_OK) { s_ptx = NULL; r = PAPP_E_LIMIT; goto out; }
+        rmt_copy_encoder_config_t ec = {};
+        if (rmt_new_copy_encoder(&ec, &s_ptx_enc) != ESP_OK) { s_ptx_enc = NULL; ptx_close(); r = PAPP_E_IO; goto out; }
+        if (rmt_enable(s_ptx) != ESP_OK) { ptx_close(); r = PAPP_E_IO; goto out; }
+        s_ptx_gpio = gpio;
+        p->use = PAPP_IO_USE_RMT;
+        p->od_bus = 0;
+    }
+    uint32_t want = carrier_hz ? (carrier_hz << 8 | (uint32_t)carrier_duty) : 0;
+    if (want != s_ptx_carrier) {            /* the carrier can only change while the channel is off */
+        rmt_disable(s_ptx);
+        esp_err_t e;
+        if (carrier_hz) {
+            rmt_carrier_config_t c = { .frequency_hz = carrier_hz,
+                                       .duty_cycle = (carrier_duty ? carrier_duty : 33) / 100.0f };
+            e = rmt_apply_carrier(s_ptx, &c);
+        } else {
+            e = rmt_apply_carrier(s_ptx, NULL);
+        }
+        rmt_enable(s_ptx);
+        if (e != ESP_OK) { r = PAPP_E_ARG; goto out; }
+        s_ptx_carrier = want;
+    }
+    if (!n) goto out;
+    size_t ns = (n + 1) / 2;
+    sym = heap_caps_calloc(ns, sizeof *sym, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!sym) { r = PAPP_E_IO; goto out; }
+    uint64_t total = 0;
+    int lv = first_level ? 1 : 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t d = us[i] < 1 ? 1 : us[i] > 32767 ? 32767 : us[i];
+        total += d;
+        if (i & 1) { sym[i / 2].duration1 = d; sym[i / 2].level1 = lv; }
+        else       { sym[i / 2].duration0 = d; sym[i / 2].level0 = lv; }
+        lv ^= 1;
+    }
+    if (n & 1) { sym[ns - 1].duration1 = 0; sym[ns - 1].level1 = 0; }   /* ends the frame */
+    rmt_transmit_config_t tc = { .loop_count = 0, .flags.eot_level = 0 };
+    if (rmt_transmit(s_ptx, s_ptx_enc, sym, ns * sizeof *sym, &tc) != ESP_OK ||
+        rmt_tx_wait_all_done(s_ptx, (int)(total / 1000) + 200) != ESP_OK) r = PAPP_E_IO;
+out:
+    if (sym) heap_caps_free(sym);
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static bool IRAM_ATTR prx_done_cb(rmt_channel_handle_t ch, const rmt_rx_done_event_data_t *ed, void *arg)
+{
+    (void)ch; (void)arg;
+    BaseType_t woke = pdFALSE;
+    s_prx_n = ed->num_symbols;
+    xSemaphoreGiveFromISR(s_prx_done, &woke);
+    return woke == pdTRUE;
+}
+
+static int io_pulses_in(int gpio, uint16_t *us, size_t max, uint32_t idle_us, uint32_t timeout_ms, int *first_level)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0;
+    pin_t *p = find(gpio);
+    if (!p || busy(p) || !us || !max) { r = PAPP_E_ARG; goto out; }
+    if (idle_us < 100) idle_us = 100;
+    if (idle_us > 30000) idle_us = 30000;
+    if (timeout_ms > 10000) timeout_ms = 10000;
+    hold_pad();
+    if (!s_prx_done) s_prx_done = xSemaphoreCreateBinary();
+    if (!s_prx_buf) s_prx_buf = heap_caps_malloc(PULSE_RXSYM * sizeof *s_prx_buf, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_prx_done || !s_prx_buf) { r = PAPP_E_IO; goto out; }
+    if (s_prx_gpio != gpio) {
+        prx_close();
+        if (gpio == s_rmt_gpio) rmt_close();
+        if (gpio == s_ptx_gpio) ptx_close();
+        pwm_detach(p);
+        irq_off(gpio);
+        gpio_reset_pin(gpio);
+        rmt_rx_channel_config_t cc = { .gpio_num = gpio, .clk_src = RMT_CLK_SRC_DEFAULT,
+                                       .resolution_hz = PULSE_HZ, .mem_block_symbols = 48 };
+        if (rmt_new_rx_channel(&cc, &s_prx) != ESP_OK) { s_prx = NULL; r = PAPP_E_LIMIT; goto out; }
+        rmt_rx_event_callbacks_t cb = { .on_recv_done = prx_done_cb };
+        if (rmt_rx_register_event_callbacks(s_prx, &cb, NULL) != ESP_OK ||
+            rmt_enable(s_prx) != ESP_OK) { prx_close(); r = PAPP_E_IO; goto out; }
+        gpio_pullup_en(gpio);               /* IR receivers pull low: rest high */
+        s_prx_gpio = gpio;
+        p->use = PAPP_IO_USE_RMT;
+        p->od_bus = 0;
+    }
+    xSemaphoreTake(s_prx_done, 0);
+    rmt_receive_config_t rc = { .signal_range_min_ns = 1000, .signal_range_max_ns = idle_us * 1000 };
+    if (rmt_receive(s_prx, s_prx_buf, PULSE_RXSYM * sizeof *s_prx_buf, &rc) != ESP_OK) { r = PAPP_E_IO; goto out; }
+    bool got = false;
+    for (uint32_t waited = 0; !got && waited <= timeout_ms + 40; waited += 20) {
+        got = xSemaphoreTake(s_prx_done, pdMS_TO_TICKS(20)) == pdTRUE;
+        if (lx_svc_exit_flag) break;
+        /* a frame that started keeps going past timeout_ms until the line rests */
+        if (!got && waited >= timeout_ms && gpio_get_level(gpio) == 1) break;
+    }
+    if (!got) {                             /* nothing: cancel the receive */
+        rmt_disable(s_prx);
+        rmt_enable(s_prx);
+        goto out;
+    }
+    size_t n = 0, ns = s_prx_n;
+    if (first_level) *first_level = ns ? s_prx_buf[0].level0 : 0;
+    for (size_t i = 0; i < ns && n < max; i++) {
+        if (!s_prx_buf[i].duration0) break;
+        us[n++] = (uint16_t)s_prx_buf[i].duration0;
+        if (!s_prx_buf[i].duration1 || n >= max) break;
+        us[n++] = (uint16_t)s_prx_buf[i].duration1;
+    }
+    r = (int)n;
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+/* ── v3: pulse counters / quadrature encoders (PCNT) ────────────────────── */
+
+#define CNT_MAX 4
+#define CNT_LIM 30000
+
+static struct {
+    pcnt_unit_handle_t unit;
+    pcnt_channel_handle_t ch[2];
+    int8_t pin[2];
+    int32_t offset;
+} s_cnt[CNT_MAX];
+
+static void cnt_free(int h)
+{
+    if (h < 0 || h >= CNT_MAX || !s_cnt[h].unit) return;
+    pcnt_unit_stop(s_cnt[h].unit);
+    pcnt_unit_disable(s_cnt[h].unit);
+    pcnt_unit_remove_watch_point(s_cnt[h].unit, CNT_LIM);
+    pcnt_unit_remove_watch_point(s_cnt[h].unit, -CNT_LIM);
+    for (int i = 0; i < 2; i++)
+        if (s_cnt[h].ch[i]) { pcnt_del_channel(s_cnt[h].ch[i]); s_cnt[h].ch[i] = NULL; }
+    pcnt_del_unit(s_cnt[h].unit);
+    s_cnt[h].unit = NULL;
+    for (int i = 0; i < 2; i++) {
+        pin_t *p = s_cnt[h].pin[i] >= 0 ? find(s_cnt[h].pin[i]) : NULL;
+        if (p && p->use == PAPP_IO_USE_COUNTER) p->use = PAPP_IO_USE_INPUT;
+        s_cnt[h].pin[i] = -1;
+    }
+}
+
+static int cnt_claim(int gpio)
+{
+    pin_t *p = find(gpio);
+    if (!p || busy(p)) return PAPP_E_ARG;
+    for (int h = 0; h < CNT_MAX; h++)       /* one counter per pin */
+        if (s_cnt[h].unit && (s_cnt[h].pin[0] == gpio || s_cnt[h].pin[1] == gpio)) cnt_free(h);
+    int r = io_mode(gpio, PAPP_IO_INPUT_PULLUP);   /* encoders and open-collector sensors want it */
+    if (r < 0) return r;
+    p->use = PAPP_IO_USE_COUNTER;
+    return 0;
+}
+
+static int io_counter_open(int pin_a, int pin_b, int mode, uint32_t filter_ns)
+{
+    SVC_ENTER();
+    lock();
+    int r = PAPP_E_ARG, h;
+    bool enc = mode == PAPP_IO_CNT_ENCODER;
+    if (mode < PAPP_IO_CNT_RISING || mode > PAPP_IO_CNT_ENCODER || (enc && (pin_b < 0 || pin_b == pin_a))) goto out;
+    for (h = 0; h < CNT_MAX && s_cnt[h].unit; h++) {}
+    if (h == CNT_MAX) { r = PAPP_E_LIMIT; goto out; }
+    hold_pad();
+    if ((r = cnt_claim(pin_a)) < 0 || (enc && (r = cnt_claim(pin_b)) < 0)) goto out;
+    for (h = 0; h < CNT_MAX && s_cnt[h].unit; h++) {}     /* cnt_claim may have freed one */
+    s_cnt[h].pin[0] = (int8_t)pin_a;
+    s_cnt[h].pin[1] = (int8_t)(enc ? pin_b : -1);
+    s_cnt[h].offset = 0;
+    pcnt_unit_config_t uc = { .high_limit = CNT_LIM, .low_limit = -CNT_LIM, .flags.accum_count = 1 };
+    r = PAPP_E_IO;
+    if (pcnt_new_unit(&uc, &s_cnt[h].unit) != ESP_OK) { s_cnt[h].unit = NULL; r = PAPP_E_LIMIT; goto fail; }
+    if (filter_ns) {
+        pcnt_glitch_filter_config_t fc = { .max_glitch_ns = filter_ns > 12000 ? 12000 : filter_ns };
+        pcnt_unit_set_glitch_filter(s_cnt[h].unit, &fc);
+    }
+    pcnt_chan_config_t ca = { .edge_gpio_num = pin_a, .level_gpio_num = enc ? pin_b : -1 };
+    if (pcnt_new_channel(s_cnt[h].unit, &ca, &s_cnt[h].ch[0]) != ESP_OK) { s_cnt[h].ch[0] = NULL; goto fail; }
+    if (enc) {
+        pcnt_chan_config_t cb = { .edge_gpio_num = pin_b, .level_gpio_num = pin_a };
+        if (pcnt_new_channel(s_cnt[h].unit, &cb, &s_cnt[h].ch[1]) != ESP_OK) { s_cnt[h].ch[1] = NULL; goto fail; }
+        pcnt_channel_set_edge_action(s_cnt[h].ch[0], PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
+        pcnt_channel_set_level_action(s_cnt[h].ch[0], PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
+        pcnt_channel_set_edge_action(s_cnt[h].ch[1], PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE);
+        pcnt_channel_set_level_action(s_cnt[h].ch[1], PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
+    } else {
+        pcnt_channel_edge_action_t up = PCNT_CHANNEL_EDGE_ACTION_INCREASE, hold = PCNT_CHANNEL_EDGE_ACTION_HOLD;
+        pcnt_channel_set_edge_action(s_cnt[h].ch[0], mode == PAPP_IO_CNT_FALLING ? hold : up,
+                                                     mode == PAPP_IO_CNT_RISING ? hold : up);
+        pcnt_channel_set_level_action(s_cnt[h].ch[0], PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_KEEP);
+    }
+    pcnt_unit_add_watch_point(s_cnt[h].unit, CNT_LIM);      /* accum_count needs the limits watched */
+    pcnt_unit_add_watch_point(s_cnt[h].unit, -CNT_LIM);
+    if (pcnt_unit_enable(s_cnt[h].unit) != ESP_OK || pcnt_unit_clear_count(s_cnt[h].unit) != ESP_OK ||
+        pcnt_unit_start(s_cnt[h].unit) != ESP_OK) goto fail;
+    r = h;
+    goto out;
+fail:
+    if (s_cnt[h].unit) {
+        cnt_free(h);
+    } else {
+        for (int i = 0; i < 2; i++) {
+            pin_t *p = s_cnt[h].pin[i] >= 0 ? find(s_cnt[h].pin[i]) : NULL;
+            if (p) p->use = PAPP_IO_USE_INPUT;
+            s_cnt[h].pin[i] = -1;
+        }
+    }
+out:
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_counter_read(int h, int32_t *value)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0, v = 0;
+    if (h < 0 || h >= CNT_MAX || !s_cnt[h].unit || !value) r = PAPP_E_ARG;
+    else if (pcnt_unit_get_count(s_cnt[h].unit, &v) != ESP_OK) r = PAPP_E_IO;
+    else *value = s_cnt[h].offset + v;
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static int io_counter_set(int h, int32_t value)
+{
+    SVC_ENTER();
+    lock();
+    int r = 0;
+    if (h < 0 || h >= CNT_MAX || !s_cnt[h].unit) r = PAPP_E_ARG;
+    else if (pcnt_unit_clear_count(s_cnt[h].unit) != ESP_OK) r = PAPP_E_IO;
+    else s_cnt[h].offset = value;
+    unlock();
+    SVC_LEAVE();
+    return r;
+}
+
+static void io_counter_close(int h)
+{
+    SVC_ENTER();
+    lock();
+    cnt_free(h);
+    unlock();
+    SVC_LEAVE();
+}
+
+/* ── v3: watchdog (the board restarts when the app stops feeding it) ────── */
+
+static esp_timer_handle_t s_wdt_tmr;
+static volatile int64_t s_wdt_last;
+static volatile int64_t s_wdt_us;           /* 0 = off */
+
+static void wdt_check(void *arg)
+{
+    (void)arg;
+    int64_t us = s_wdt_us;
+    if (us && esp_timer_get_time() - s_wdt_last > us) {
+        ESP_LOGE(TAG, "app watchdog: not fed for %lld ms - restarting", (long long)(us / 1000));
+        esp_restart();
+    }
+}
+
+static void wdt_stop(void)
+{
+    s_wdt_us = 0;
+    if (s_wdt_tmr) esp_timer_stop(s_wdt_tmr);
+}
+
+static int io_wdt(uint32_t timeout_ms)
+{
+    SVC_ENTER();
+    int r = 0;
+    if (!timeout_ms) { wdt_stop(); goto out; }
+    if (timeout_ms < 100) timeout_ms = 100;
+    if (!s_wdt_tmr) {
+        esp_timer_create_args_t a = { .callback = wdt_check, .name = "app_wdt" };
+        if (esp_timer_create(&a, &s_wdt_tmr) != ESP_OK) { s_wdt_tmr = NULL; r = PAPP_E_IO; goto out; }
+    }
+    s_wdt_last = esp_timer_get_time();
+    s_wdt_us = (int64_t)timeout_ms * 1000;
+    esp_timer_stop(s_wdt_tmr);
+    if (esp_timer_start_periodic(s_wdt_tmr, 50000) != ESP_OK) { s_wdt_us = 0; r = PAPP_E_IO; }
+out:
+    SVC_LEAVE();
+    return r;
+}
+
+static void io_wdt_feed(void) { s_wdt_last = esp_timer_get_time(); }
+
+/* ── v3 pin hooks ───────────────────────────────────────────────────────── */
+
+static bool v3_drop(int gpio)
+{
+    bool had = false;
+    if (gpio == s_ptx_gpio) { ptx_close(); had = true; }
+    if (gpio == s_prx_gpio) { prx_close(); had = true; }
+    for (int h = 0; h < CNT_MAX; h++)
+        if (s_cnt[h].unit && (s_cnt[h].pin[0] == gpio || s_cnt[h].pin[1] == gpio)) { cnt_free(h); had = true; }
+    return had;
+}
+
+static void v3_close_all(void)
+{
+    ptx_close();
+    prx_close();
+    for (int h = 0; h < CNT_MAX; h++) cnt_free(h);
+    wdt_stop();
+}
+
 /* ── teardown / emergency stop ──────────────────────────────────────────── */
 
 static void release_all(void)
@@ -892,6 +1278,7 @@ static void release_all(void)
     for (int i = 0; i < s_npin; i++)
         if (s_pin[i].use != PAPP_IO_USE_FREE || s_pin[i].od_bus) { pin_free(&s_pin[i]); n++; }
     rmt_close();
+    v3_close_all();
     for (int g = 0; g < 64; g++) irq_off(g);
     s_irq_pend[0] = s_irq_pend[1] = 0;
     memset(s_tmr, 0, sizeof s_tmr);
@@ -944,4 +1331,12 @@ const papp_if_io_t lx_if_io = {
     .ow_bit = io_ow_bit,
     .ow_byte = io_ow_byte,
     .dht_read = io_dht_read,
+    .pulses_out = io_pulses_out,
+    .pulses_in = io_pulses_in,
+    .counter_open = io_counter_open,
+    .counter_read = io_counter_read,
+    .counter_set = io_counter_set,
+    .counter_close = io_counter_close,
+    .wdt = io_wdt,
+    .wdt_feed = io_wdt_feed,
 };
