@@ -951,7 +951,9 @@ static const mp_obj_module_t p4_ai_module = { .base = { &mp_type_module }, .glob
 
 extern const mp_obj_module_t dm_p4_sound_module;               /* port/modsound.c */
 extern const mp_obj_module_t dm_p4_camera_module, dm_p4_zone_module;   /* port/modzone.c */
+extern const mp_obj_module_t dm_p4_gamepad_module;             /* port/modpad.c */
 static const mp_rom_map_elem_t p4_globals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_gamepad), MP_ROM_PTR(&dm_p4_gamepad_module) },
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_p4) },
     { MP_ROM_QSTR(MP_QSTR_ai), MP_ROM_PTR(&p4_ai_module) },
     { MP_ROM_QSTR(MP_QSTR_sound), MP_ROM_PTR(&dm_p4_sound_module) },
