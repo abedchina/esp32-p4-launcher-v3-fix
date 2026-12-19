@@ -15,7 +15,9 @@
 #include "lx_net.h"
 #include "home.h"
 
+#include <dirent.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -86,21 +88,43 @@ static void sd_retry_task(void *arg)
  * USB-Serial-JTAG port when it connects. After such a reset the Developer Mode app
  * (MicroPython REPL on the USB port) is started at once, so Thonny finds its >>>
  * prompt without anyone touching the board. /sd/config/devmode_noauto turns it off. */
+/* Developer Mode in /sd/apps/devmode, or in any home-screen folder (/sd/apps/<folder>/devmode):
+ * the Store puts it in "Abed", and a folder can be renamed on the card */
+static bool devmode_find(char *path, size_t n)
+{
+    struct stat st;
+    snprintf(path, n, "/sd/apps/devmode/devmode.papp");
+    if (stat(path, &st) == 0) return true;
+    snprintf(path, n, "/sd/apps/Abed/devmode/devmode.papp");
+    if (stat(path, &st) == 0) return true;
+    DIR *d = opendir("/sd/apps");
+    if (!d) return false;
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' || strlen(e->d_name) > 64) continue;
+        snprintf(path, n, "/sd/apps/%.64s/devmode/devmode.papp", e->d_name);
+        found = stat(path, &st) == 0;
+    }
+    closedir(d);
+    return found;
+}
+
 static void devmode_autostart(void)
 {
     if (esp_reset_reason() != ESP_RST_USB) return;
     struct stat st;
     if (stat("/sd/config/devmode_noauto", &st) == 0) return;
-    static const char *const paths[] = { "/sd/apps/devmode/devmode.papp", "/sd/apps/Abed/devmode/devmode.papp" };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        if (stat(paths[i], &st) != 0) continue;
-        char err[160];
-        static const char *const args[] = { "thonny" };      /* the app: don't run main.py by itself */
-        ESP_LOGI(TAG, "USB reset (Thonny?): starting %s", paths[i]);
-        if (lx_app_launch(paths[i], 1, args, err, sizeof(err)) != ESP_OK)
-            ESP_LOGW(TAG, "Developer Mode did not start: %s", err);
+    char path[128];
+    if (!devmode_find(path, sizeof(path))) {
+        ESP_LOGI(TAG, "USB reset, but Developer Mode is not on the card");
         return;
     }
+    char err[160];
+    static const char *const args[] = { "thonny" };          /* the app: don't run main.py by itself */
+    ESP_LOGI(TAG, "USB reset (Thonny?): starting %s", path);
+    if (lx_app_launch(path, 1, args, err, sizeof(err)) != ESP_OK)
+        ESP_LOGW(TAG, "Developer Mode did not start: %s", err);
 }
 
 void app_main(void)

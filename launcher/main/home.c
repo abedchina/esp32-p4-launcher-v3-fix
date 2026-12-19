@@ -91,9 +91,35 @@ static lv_obj_t *s_home, *s_settings;
 
 /* Personal look: owner name under the title, wallpaper from the SD card */
 #define OWNER_NAME     "Abed Mihilia"
+#define OWNER_FILE     "/sd/launcher/name.txt"
 #define WALLPAPER_FILE "/sd/launcher/background.png"
 #define AVATAR_FILE    "/sd/launcher/avatar.png"
 static bool s_wallpaper;
+
+/* The name at the top: the first line of /sd/launcher/name.txt (letters the font has:
+ * English, digits, signs), else OWNER_NAME */
+static const char *owner_name(void)
+{
+    static char name[33];
+    name[0] = 0;
+    FILE *f = fopen(OWNER_FILE, "r");
+    if (f) {
+        char line[96];
+        if (fgets(line, sizeof line, f)) {
+            const char *s = line;
+            if ((uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s += 3;   /* UTF-8 BOM */
+            size_t o = 0;
+            for (; *s && *s != '\r' && *s != '\n' && o + 1 < sizeof name; s++)
+                if (*s >= 0x20 && *s < 0x7F) name[o++] = *s;
+            while (o && name[o - 1] == ' ') o--;
+            name[o] = 0;
+        }
+        fclose(f);
+    }
+    const char *p = name;
+    while (*p == ' ') p++;
+    return *p ? p : OWNER_NAME;
+}
 static lv_obj_t *s_clk_area;            /* home clock: opens the clock setup (RTC boards) */
 static void on_clk_open(lv_event_t *ev);
 static lv_obj_t *s_clock, *s_date, *s_sd_free, *s_sd_apps, *s_grid, *s_count, *s_title;
@@ -595,7 +621,7 @@ static void build_home(void)
         lv_obj_t *av = lv_image_create(s_home);
         lv_image_set_src(av, "S:" AVATAR_FILE);
         lv_obj_set_pos(av, 14, 10);
-        lv_obj_t *name = label(s_home, &lv_font_montserrat_28, C_TEXT, OWNER_NAME);
+        lv_obj_t *name = label(s_home, &lv_font_montserrat_28, C_TEXT, owner_name());
         lv_obj_set_pos(name, 98, 14);
         lv_obj_t *sub = label(s_home, &lv_font_montserrat_16, C_ACCENT, "P4 Launcher");
         lv_obj_set_pos(sub, 100, 52);
@@ -604,7 +630,7 @@ static void build_home(void)
         lv_obj_set_pos(p4, 18, 6);
         lv_obj_t *name = label(s_home, &lv_font_montserrat_48, C_TEXT, "Launcher");
         lv_obj_set_pos(name, 92, 6);
-        lv_obj_t *sub = label(s_home, &lv_font_montserrat_20, C_ACCENT, OWNER_NAME);
+        lv_obj_t *sub = label(s_home, &lv_font_montserrat_20, C_ACCENT, owner_name());
         lv_obj_set_pos(sub, 22, 60);
     }
 
