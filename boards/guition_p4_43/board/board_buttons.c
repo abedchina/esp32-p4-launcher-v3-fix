@@ -12,6 +12,9 @@
 #include "board_internal.h"
 #include "board_pins.h"
 
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
 #include "esp_log.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -26,9 +29,6 @@ static const char *TAG = "bsp_buttons";
 #define ADC_HIGH     2800
 #define ADC_MID_LO   1200
 #define ADC_MID_HI   2200
-/* An analog pad pin above this with the internal pull-up has nothing on it (the
- * pad's ladder would hold it well below; an open pin goes to ~4095) */
-#define PAD_OPEN_PIN 3500
 
 /* Paddle pot range measured in the reference (Phase 35) */
 #define PADDLE_RAW_MIN  5
@@ -78,6 +78,21 @@ static bool pad_detect(void)
     return present;
 }
 
+/* 1 "on", 0 "off", -1 detect (no file, or anything else) */
+#define PAD_SETTING_FILE "/sd/config/gpio_pad.txt"
+static int pad_setting(void)
+{
+    FILE *f = fopen(PAD_SETTING_FILE, "r");
+    if (!f) return -1;
+    char w[8] = "";
+    int n = fscanf(f, "%7s", w);
+    fclose(f);
+    if (n != 1) return -1;
+    if (strcasecmp(w, "on") == 0 || strcmp(w, "1") == 0) return 1;
+    if (strcasecmp(w, "off") == 0 || strcmp(w, "0") == 0) return 0;
+    return -1;
+}
+
 esp_err_t bsp_buttons_init(void)
 {
     adc_oneshot_unit_init_cfg_t unit = { .unit_id = ADC_UNIT_2 };
@@ -92,42 +107,23 @@ esp_err_t bsp_buttons_init(void)
     s_battery = adc_channel(BOARD_BATTERY_ADC, &s_ch_battery);
     if (s_battery) board_set_cap(BSP_CAP_BATTERY);
 
-    /* Some pads lose the R1 pull-down (bad joint on R2), so a failed detect alone
-     * does not disable the pad. The analog pins decide then: the pad's resistor
-     * ladder holds each one low, so it reads low with an internal pull-down AND
-     * with an internal pull-up. An open pin (bare header, or a carrier PCB that
-     * routes these GPIOs to its pin rows) reads low with the pull-down but goes
-     * to the rail with the pull-up - that is "no pad". Without the pull-up test
-     * a carrier's open traces enabled the pad and their noise pressed buttons. */
-    if (!pad_detect()) {
-        const int apins[] = { BOARD_PAD_JOY_LR, BOARD_PAD_JOY_UD, BOARD_PAD_AB };
-        adc_channel_t chs[3];
-        int worst = 0, open = 0;
-        for (size_t i = 0; i < 3; i++) {
-            if (!adc_channel(apins[i], &chs[i])) { worst = 4095; continue; }
-            gpio_pulldown_en(apins[i]);         /* after the ADC setup, which clears pulls */
-        }
-        vTaskDelay(pdMS_TO_TICKS(5));
-        for (size_t i = 0; i < 3 && worst < 4095; i++) {
-            int v = adc_read(chs[i]);
-            if (v > worst) worst = v;
-        }
-        for (size_t i = 0; i < 3; i++) gpio_pulldown_dis(apins[i]);
-        if (worst <= 600) {
-            for (size_t i = 0; i < 3; i++) gpio_pullup_en(apins[i]);
-            vTaskDelay(pdMS_TO_TICKS(5));
-            for (size_t i = 0; i < 3; i++)
-                if (adc_read(chs[i]) > PAD_OPEN_PIN) open++;
-            for (size_t i = 0; i < 3; i++) gpio_pullup_dis(apins[i]);
-        }
-        if (worst > 600 || open > 0) {
-            ESP_LOGI(TAG, "GPIO gamepad not connected (GPIO %d high with pull-up, analog %d, %d open)",
-                     BOARD_PAD_DETECT, worst, open);
-            return s_paddle ? ESP_OK : ESP_ERR_NOT_FOUND;
-        }
-        ESP_LOGW(TAG, "GPIO gamepad: GPIO %d high with pull-up (R2 pull-down missing?) - pad enabled anyway",
-                 BOARD_PAD_DETECT);
+    /* /sd/config/gpio_pad.txt: "off" = never a pad on these pins, "on" = always one
+     * (a pad whose R1 detect fails), anything else / no file = detect. */
+    int setting = pad_setting();
+    if (setting == 0) {
+        ESP_LOGI(TAG, "GPIO gamepad off (%s)", PAD_SETTING_FILE);
+        return s_paddle ? ESP_OK : ESP_ERR_NOT_FOUND;
     }
+
+    /* Detect failed: no pad. The old fallback (the analog pins with pull-down and
+     * pull-up) still took some bare boards for a pad - touching a header pin then
+     * moved the home screen - so a pad with a broken R1 detect needs "on" now. */
+    if (setting < 0 && !pad_detect()) {
+        ESP_LOGI(TAG, "GPIO gamepad not connected (GPIO %d high; \"on\" in %s forces it)",
+                 BOARD_PAD_DETECT, PAD_SETTING_FILE);
+        return s_paddle ? ESP_OK : ESP_ERR_NOT_FOUND;
+    }
+    if (setting == 1) ESP_LOGI(TAG, "GPIO gamepad on (%s)", PAD_SETTING_FILE);
 
     for (size_t i = 0; i < N_DIGITAL; i++) {
         gpio_config_t cfg = {
