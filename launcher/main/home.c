@@ -569,12 +569,13 @@ static void build_home(void)
     lv_obj_set_style_bg_grad_color(s_home, C_BG_BOTTOM, 0);
     lv_obj_set_style_bg_grad_dir(s_home, LV_GRAD_DIR_VER, 0);
 
-    /* Wallpaper and round photo are built into the launcher; LVGL reads them from the card */
+    /* Wallpaper and round photo are built into the launcher; LVGL reads them from the card.
+     * Written only when missing: a picture the user put there (any size) stays. */
     struct stat cst;
     if (stat("/sd", &cst) == 0) {
         mkdir("/sd/launcher", 0775);
-        embedded_file(WALLPAPER_FILE, background_png_start, background_png_end, false);
-        embedded_file(AVATAR_FILE, avatar_png_start, avatar_png_end, false);
+        embedded_file(WALLPAPER_FILE, background_png_start, background_png_end, true);
+        embedded_file(AVATAR_FILE, avatar_png_start, avatar_png_end, true);
     }
 
     /* Wallpaper: /sd/launcher/background.png (800x480) behind everything, if it is on the card */
