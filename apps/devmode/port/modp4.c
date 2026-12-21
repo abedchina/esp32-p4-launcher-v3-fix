@@ -14,6 +14,7 @@
  *   p4.ai.entered("pen")            # True ONCE each time a pen comes into the zone
  *   p4.ai.left("pen")               # True ONCE each time it goes out (missing 2 results)
  *   p4.sound ...                    # the microphone + a sound model: see port/modsound.c
+ *   p4.speaker ...                  # WAV files / tones on the speaker: see port/modspeaker.c
  *
  * The camera runs in the screen thread (live picture with boxes on the board's screen),
  * the model on core 1 in its own thread; Python only reads the latest result, so a
@@ -952,8 +953,10 @@ static const mp_obj_module_t p4_ai_module = { .base = { &mp_type_module }, .glob
 extern const mp_obj_module_t dm_p4_sound_module;               /* port/modsound.c */
 extern const mp_obj_module_t dm_p4_camera_module, dm_p4_zone_module;   /* port/modzone.c */
 extern const mp_obj_module_t dm_p4_gamepad_module;             /* port/modpad.c */
+extern const mp_obj_module_t dm_p4_speaker_module;             /* port/modspeaker.c */
 static const mp_rom_map_elem_t p4_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_gamepad), MP_ROM_PTR(&dm_p4_gamepad_module) },
+    { MP_ROM_QSTR(MP_QSTR_speaker), MP_ROM_PTR(&dm_p4_speaker_module) },
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_p4) },
     { MP_ROM_QSTR(MP_QSTR_ai), MP_ROM_PTR(&p4_ai_module) },
     { MP_ROM_QSTR(MP_QSTR_sound), MP_ROM_PTR(&dm_p4_sound_module) },

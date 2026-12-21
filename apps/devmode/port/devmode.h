@@ -50,3 +50,6 @@ void dm_sound_stop(void);
 void dm_sound_autostart(void);                          /* Sound Python: listen from the start */
 int  dm_sound_draw(uint16_t *px, int stride);           /* the 640 x 480 left part */
 void dm_sound_overlay(uint16_t *px, int stride);        /* one line over the camera picture */
+
+/* p4.speaker (port/modspeaker.c): WAV files + tones in their own thread */
+void dm_speaker_stop(void);
