@@ -41,7 +41,7 @@ SOURCES += [os.path.join(MP, "shared", "readline", "readline.c"),
             os.path.join(MP, "shared", "timeutils", "timeutils.c")]
 SOURCES += [os.path.join(HERE, "port", f) for f in ("mphal.c", "modos.c", "modmachine.c", "modp4.c", "modsound.c", "modzone.c",
                                                     "modonewire.c", "modhw3.c", "modhw4.c", "modnet.c", "modble.c",
-                                                    "modpad.c", "modspeaker.c")]
+                                                    "modpad.c", "modspeaker.c", "modmic.c")]
 SOURCES += [os.path.join(HERE, "main.c")]
 
 

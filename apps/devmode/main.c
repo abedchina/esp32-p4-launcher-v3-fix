@@ -375,6 +375,7 @@ int main(int argc, char **argv)
         dm_ai_stop();                                               /* model + camera off */
         dm_sound_stop();                                            /* microphone + sound model off */
         dm_speaker_stop();                                          /* p4.speaker: stop playing */
+        dm_mic_stop();                                              /* p4.mic: end + write the recording */
         dm_machine_reset();                                         /* pins / buses off */
         gc_sweep_all();
         mp_deinit();
